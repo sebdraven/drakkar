@@ -5,6 +5,7 @@
 //!           -> export NetworkX (pour APKolgomorov).
 
 pub mod bulk;
+pub mod callgraph;
 pub mod cfg;
 pub mod enrich;
 pub mod export;
