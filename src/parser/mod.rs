@@ -552,7 +552,12 @@ mod tests {
         assert_eq!(art_rank("classes.dex").0, 1);
         assert_eq!(art_rank("classes2.dex").0, 2);
         assert_eq!(art_rank("classes10.dex").0, 10);
-        for off in ["classes1.dex", "classes02.dex", "classes+3.dex", "/tmp/x.dex"] {
+        for off in [
+            "classes1.dex",
+            "classes02.dex",
+            "classes+3.dex",
+            "/tmp/x.dex",
+        ] {
             assert_eq!(art_rank(off).0, u32::MAX, "{off}");
         }
     }
@@ -567,7 +572,11 @@ mod tests {
         assert_eq!(first.dex_sha256.len(), 64);
         let mut origins = HashMap::from([(
             "Lcom/x/Y;".to_string(),
-            vec![origin("classes10.dex"), origin("classes2.dex"), first.clone()],
+            vec![
+                origin("classes10.dex"),
+                origin("classes2.dex"),
+                first.clone(),
+            ],
         )]);
         sort_art_order(&mut origins);
         let names: Vec<&str> = origins["Lcom/x/Y;"]
