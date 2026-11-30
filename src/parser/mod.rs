@@ -45,9 +45,10 @@ pub mod ui_callbacks;
 pub mod xapk;
 
 use crate::cfg::CallGraph;
-use crate::model::ApkFeatures;
+use crate::model::{ApkFeatures, DexOrigin};
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
@@ -120,15 +121,26 @@ pub fn parse_apk(src: impl Into<source::Source>, splits: &[xapk::Split]) -> Resu
 
     // DEX : chaque classes*.dex -> edges inter-proc accumulés dans le même graphe.
     for item in &entries.dex_files {
-        let edges = match item {
-            Extracted::File(path) => dex::extract(path, &mut features),
-            Extracted::Mem(blob) => dex::extract_bytes(&blob.bytes, &blob.name, &mut features),
+        let read;
+        let blob = match item {
+            Extracted::File { path, name } => {
+                read = DexBlob {
+                    name: name.clone(),
+                    bytes: std::fs::read(path)
+                        .with_context(|| format!("read dex {}", path.display()))?,
+                };
+                &read
+            }
+            Extracted::Mem(blob) => blob,
         };
-        let edges = edges.with_context(|| format!("parse {}", item.label()))?;
+        let label = item.label();
+        let edges = dex::extract_bytes(&blob.bytes, &label, &blob.origin(), &mut features)
+            .with_context(|| format!("parse {label}"))?;
         for e in edges {
             call_graph.add_call(e.caller, e.callee, e.site);
         }
     }
+    sort_art_order(&mut features.class_origins);
 
     // La hiérarchie de classes n'existe qu'une fois tous les DEX lus : un
     // multidex peut porter la super-classe dans un autre fichier que la sous-classe.
@@ -136,7 +148,7 @@ pub fn parse_apk(src: impl Into<source::Source>, splits: &[xapk::Split]) -> Resu
 
     // ELF natifs : symboles des .so.
     for item in &entries.so_files {
-        if let Extracted::File(so_path) = item {
+        if let Extracted::File { path: so_path, .. } = item {
             elf::extract(so_path, &mut features)
                 .with_context(|| format!("parse {}", so_path.display()))?;
         }
@@ -172,8 +184,12 @@ pub fn parse_dex(src: impl Into<source::Source>) -> Result<ParsedApk> {
     let mut features = ApkFeatures::default();
     let mut call_graph = CallGraph::new();
 
-    let label = src.to_string();
-    let edges = dex::extract_bytes(&src.read_all()?, &label, &mut features)
+    let blob = DexBlob {
+        name: src.to_string(),
+        bytes: src.read_all()?,
+    };
+    let label = &blob.name;
+    let edges = dex::extract_bytes(&blob.bytes, label, &blob.origin(), &mut features)
         .with_context(|| format!("parse {label}"))?;
     for e in edges {
         call_graph.add_call(e.caller, e.callee, e.site);
@@ -208,17 +224,55 @@ pub struct DexBlob {
     pub bytes: Vec<u8>,
 }
 
+impl DexBlob {
+    pub fn origin(&self) -> DexOrigin {
+        DexOrigin {
+            dex: self.name.clone(),
+            dex_sha256: format!("{:x}", Sha256::digest(&self.bytes)),
+        }
+    }
+}
+
+/// ART load rank: `classes.dex`, then `classes2.dex`, `classes3.dex`… Any
+/// other name (`classes1.dex`, `classes02.dex`, path of a raw DEX) comes after,
+/// by name.
+pub fn art_rank(name: &str) -> (u32, &str) {
+    let index = match name
+        .strip_prefix("classes")
+        .and_then(|r| r.strip_suffix(".dex"))
+    {
+        Some("") => Some(1),
+        Some(n) if !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()) => {
+            n.parse::<u32>().ok().filter(|&k| k >= 2)
+        }
+        _ => None,
+    };
+    (index.unwrap_or(u32::MAX), name)
+}
+
+/// Sorts each class's origins by [`art_rank`]: archive entry order is not
+/// load order.
+pub fn sort_art_order(origins: &mut HashMap<String, Vec<DexOrigin>>) {
+    for list in origins.values_mut() {
+        list.sort_by(|a, b| art_rank(&a.dex).cmp(&art_rank(&b.dex)));
+    }
+}
+
 /// Une entrée retenue : écrite dans le tempdir d'un APK sur disque, ou gardée
 /// en mémoire.
 enum Extracted {
-    File(std::path::PathBuf),
+    File {
+        path: std::path::PathBuf,
+        /// Archive entry name.
+        name: String,
+    },
     Mem(DexBlob),
 }
 
 impl Extracted {
     fn label(&self) -> String {
         match self {
-            Extracted::File(path) => path.display().to_string(),
+            Extracted::File { path, .. } => path.display().to_string(),
             Extracted::Mem(blob) => blob.name.clone(),
         }
     }
@@ -226,7 +280,7 @@ impl Extracted {
     fn into_mem(self) -> Option<DexBlob> {
         match self {
             Extracted::Mem(blob) => Some(blob),
-            Extracted::File(_) => None,
+            Extracted::File { .. } => None,
         }
     }
 }
@@ -253,7 +307,10 @@ impl ApkEntries {
             Some(dir) => {
                 let dest = dir.join(flat);
                 std::fs::write(&dest, &bytes)?;
-                Extracted::File(dest)
+                Extracted::File {
+                    path: dest,
+                    name: name.to_string(),
+                }
             }
             None => Extracted::Mem(DexBlob {
                 name: name.to_string(),
@@ -481,6 +538,53 @@ mod tests {
         assert!(name.ends_with(".json"), "{name}");
         assert!(name.contains(&sha256), "{name}");
         assert!(name.starts_with("assets__données__"), "{name}");
+    }
+
+    fn origin(dex: &str) -> DexOrigin {
+        DexOrigin {
+            dex: dex.to_string(),
+            dex_sha256: format!("{:x}", Sha256::digest(dex.as_bytes())),
+        }
+    }
+
+    #[test]
+    fn art_rank_follows_multidex_numbering() {
+        assert_eq!(art_rank("classes.dex").0, 1);
+        assert_eq!(art_rank("classes2.dex").0, 2);
+        assert_eq!(art_rank("classes10.dex").0, 10);
+        for off in [
+            "classes1.dex",
+            "classes02.dex",
+            "classes+3.dex",
+            "/tmp/x.dex",
+        ] {
+            assert_eq!(art_rank(off).0, u32::MAX, "{off}");
+        }
+    }
+
+    #[test]
+    fn class_in_two_dex_keeps_both_origins_in_art_order() {
+        let blob = DexBlob {
+            name: "classes.dex".to_string(),
+            bytes: b"dex\n035\0".to_vec(),
+        };
+        let first = blob.origin();
+        assert_eq!(first.dex_sha256.len(), 64);
+        let mut origins = HashMap::from([(
+            "Lcom/x/Y;".to_string(),
+            vec![
+                origin("classes10.dex"),
+                origin("classes2.dex"),
+                first.clone(),
+            ],
+        )]);
+        sort_art_order(&mut origins);
+        let names: Vec<&str> = origins["Lcom/x/Y;"]
+            .iter()
+            .map(|o| o.dex.as_str())
+            .collect();
+        assert_eq!(names, ["classes.dex", "classes2.dex", "classes10.dex"]);
+        assert_eq!(origins["Lcom/x/Y;"][0], first);
     }
 
     #[test]

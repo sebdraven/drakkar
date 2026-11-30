@@ -4,10 +4,9 @@
 //!   DexBin -> classes -> methods -> Code.insns (&[u8])
 //!     -> dex_bytecode::decode_all -> instructions
 //!       -> filtrer invoke-* -> résoudre method@idx -> CallEdge (inter-proc)
-use crate::model::{ApkFeatures, MethodRef};
+use crate::model::{ApkFeatures, DexOrigin, MethodRef};
 use crate::parser::dex_facade::{DexBin, DexMethod};
 use anyhow::{Context, Result};
-use std::path::Path;
 
 /// Un appel résolu : caller -> callee, avec l'offset (en unités de code) du call site.
 pub struct CallEdge {
@@ -16,22 +15,19 @@ pub struct CallEdge {
     pub site: u64,
 }
 
-/// Parse le DEX et construit la liste des call edges inter-procéduraux.
-/// Peuple aussi `features.methods` et `features.strings`.
-pub fn extract(path: &Path, features: &mut ApkFeatures) -> Result<Vec<CallEdge>> {
-    edges_of(DexBin::open(path)?, features)
-}
-
-/// Même chose sur un DEX déjà en mémoire ; `label` le nomme dans les erreurs.
+/// Parses an in-memory DEX into inter-procedural call edges; `label` names it
+/// in errors. Also fills `features.methods`, `features.strings` and, from
+/// `origin`, `features.class_origins`.
 pub fn extract_bytes(
     bytes: &[u8],
     label: &str,
+    origin: &DexOrigin,
     features: &mut ApkFeatures,
 ) -> Result<Vec<CallEdge>> {
-    edges_of(DexBin::from_bytes(bytes, label)?, features)
+    edges_of(DexBin::from_bytes(bytes, label)?, origin, features)
 }
 
-fn edges_of(dex: DexBin, features: &mut ApkFeatures) -> Result<Vec<CallEdge>> {
+fn edges_of(dex: DexBin, origin: &DexOrigin, features: &mut ApkFeatures) -> Result<Vec<CallEdge>> {
     // Strings globales du DEX -> features (utile pour les règles `string:`).
     for s in dex.strings() {
         features.strings.push(s.to_string());
@@ -48,6 +44,14 @@ fn edges_of(dex: DexBin, features: &mut ApkFeatures) -> Result<Vec<CallEdge>> {
             }
         };
         let class_name = class.descriptor.to_string();
+
+        let origins = features
+            .class_origins
+            .entry(class_name.clone())
+            .or_default();
+        if !origins.contains(origin) {
+            origins.push(origin.clone());
+        }
 
         // Hiérarchie : absente pour `Ljava/lang/Object;` seulement.
         if let Some(sup) = class.superclass {
@@ -105,7 +109,7 @@ fn edges_of(dex: DexBin, features: &mut ApkFeatures) -> Result<Vec<CallEdge>> {
 
 /// Descripteur Dalvik complet du caller : (params)return, paramètres EXACTS.
 /// Ex. (Landroid/content/Context;I)V
-fn descriptor_of(method: &DexMethod<'_>) -> String {
+pub(crate) fn descriptor_of(method: &DexMethod<'_>) -> String {
     let mut d = String::from("(");
     for p in method.params {
         d.push_str(p);

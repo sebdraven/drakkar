@@ -33,6 +33,7 @@
 //! de rustc et un même binaire, ce qui suffit à comparer deux exécutions
 //! successives. **Ne pas persister ces valeurs ni les publier comme IOC.**
 
+use crate::model::DexOrigin;
 use crate::parser::dex_facade::{DexBin, DexClass, DexValue};
 use crate::parser::source::Source;
 use anyhow::{bail, Context, Result};
@@ -67,9 +68,8 @@ pub struct Insn {
 /// Une méthode désassemblée.
 pub struct MethodDisasm {
     pub name: String,
-    /// Descripteurs des paramètres déclarés. Le type de retour n'est pas rendu :
-    /// il n'apporte rien à la comparaison de deux corps de méthode.
-    pub params: Vec<String>,
+    /// Full DEX descriptor, `(params)return`.
+    pub descriptor: String,
     pub registers_size: u16,
     pub ins_size: u16,
     /// Empreinte d'opcodes, identique au calcul de `diff_dex.rs`.
@@ -89,6 +89,9 @@ pub struct StaticInit {
 /// Une classe désassemblée.
 pub struct ClassDisasm {
     pub descriptor: String,
+    /// DEX defining the class; `None` for the `--bundle` `.dasm`.
+    pub dex: Option<String>,
+    pub dex_sha256: Option<String>,
     /// Champs statiques qui ont une valeur initiale, ordre des `static_fields`.
     pub statics: Vec<StaticInit>,
     pub methods: Vec<MethodDisasm>,
@@ -98,6 +101,8 @@ pub struct ClassDisasm {
 
 pub struct DisasmReport {
     pub input: String,
+    /// DEX files read, in read order.
+    pub dexes: Vec<DexOrigin>,
     pub classes: Vec<ClassDisasm>,
     /// Classes lues en tout, avant filtre. Situe la sélection.
     pub scanned: usize,
@@ -110,14 +115,17 @@ pub fn run(input: impl Into<Source>, opts: &DisasmOptions) -> Result<DisasmRepor
 
     let mut report = DisasmReport {
         input: input.to_string(),
+        dexes: Vec::new(),
         classes: Vec::new(),
         scanned: 0,
     };
 
     for dex in &dexes {
+        let origin = dex.origin();
         DexBin::from_bytes(&dex.bytes, &dex.name)
-            .and_then(|bin| collect_from_dex(bin, opts, &mut report))
+            .and_then(|bin| collect_from_dex(bin, &origin, opts, &mut report))
             .with_context(|| format!("parse {}", dex.name))?;
+        report.dexes.push(origin);
     }
 
     if report.classes.is_empty() {
@@ -132,7 +140,12 @@ pub fn run(input: impl Into<Source>, opts: &DisasmOptions) -> Result<DisasmRepor
     Ok(report)
 }
 
-fn collect_from_dex(dex: DexBin, opts: &DisasmOptions, out: &mut DisasmReport) -> Result<()> {
+fn collect_from_dex(
+    dex: DexBin,
+    origin: &DexOrigin,
+    opts: &DisasmOptions,
+    out: &mut DisasmReport,
+) -> Result<()> {
     for class in dex.classes() {
         let class = match class {
             Ok(c) => c,
@@ -191,11 +204,7 @@ fn collect_from_dex(dex: DexBin, opts: &DisasmOptions, out: &mut DisasmReport) -
 
             methods.push(MethodDisasm {
                 name: method.name.to_string(),
-                params: method
-                    .params
-                    .iter()
-                    .map(|p| normalize(p, &opts.normalize))
-                    .collect(),
+                descriptor: normalize(&crate::parser::dex::descriptor_of(method), &opts.normalize),
                 registers_size: code.registers_size,
                 ins_size: code.ins_size,
                 fingerprint,
@@ -205,6 +214,8 @@ fn collect_from_dex(dex: DexBin, opts: &DisasmOptions, out: &mut DisasmReport) -
 
         out.classes.push(ClassDisasm {
             descriptor: normalize(&descriptor, &opts.normalize),
+            dex: Some(origin.dex.clone()),
+            dex_sha256: Some(origin.dex_sha256.clone()),
             statics: static_inits(&dex, &class, &opts.normalize),
             methods,
             codeless,
@@ -410,12 +421,21 @@ pub fn escape(s: &str) -> String {
         .replace('"', "\\\"")
 }
 
-/// Rendu texte, une instruction par ligne. Sortie conçue pour être passée à
-/// `diff` : pas d'en-tête variable, pas d'horodatage, ordre stable.
+/// Text rendering, one instruction per line. Built to be fed to `diff`: no
+/// timestamp, stable order, DEX hashes in the header only.
 pub fn render(r: &DisasmReport) -> String {
     let mut s = String::new();
+    for d in &r.dexes {
+        s.push_str(&format!("; dex {} {}\n", d.dex, d.dex_sha256));
+    }
+    if !r.dexes.is_empty() {
+        s.push('\n');
+    }
     for c in &r.classes {
-        s.push_str(&format!("== {} ==\n", c.descriptor));
+        match &c.dex {
+            Some(dex) => s.push_str(&format!("== {} ==  [{dex}]\n", c.descriptor)),
+            None => s.push_str(&format!("== {} ==\n", c.descriptor)),
+        }
         if c.codeless > 0 {
             s.push_str(&format!(
                 "   ({} méthode(s) sans code : abstraite ou native)\n",
@@ -427,9 +447,9 @@ pub fn render(r: &DisasmReport) -> String {
         }
         for m in &c.methods {
             s.push_str(&format!(
-                "\n  {}({})   regs={} ins={}  fp={:016x}  {} insn\n",
+                "\n  {}{}   regs={} ins={}  fp={:016x}  {} insn\n",
                 m.name,
-                m.params.join(", "),
+                m.descriptor,
                 m.registers_size,
                 m.ins_size,
                 m.fingerprint,
@@ -472,6 +492,19 @@ Sélection :
                          de namespaces différents :
                            --disasm-normalize com/duiyun=com/dy
                          N'affecte QUE l'affichage, jamais l'empreinte.
+                         Never applied to DEX names or SHA-256 values.
+
+Output header:
+  `; dex <name> <sha256>`, one line per DEX read, in read order, then one
+  blank line.
+    <name>    Archive entry name, verbatim (`classes2.dex`, `/` not
+              flattened), or path of the raw DEX given as argument. For an
+              XAPK the DEX comes from the base APK: <name> is the entry name
+              inside that base, not inside the container.
+    <sha256>  Full SHA-256 of the DEX bytes (64 lowercase hex).
+  Read order is archive entry order, which is not necessarily ART load order
+  (classes.dex, classes2.dex…). A class defined in two DEX files is printed
+  twice, once under each.
 
 Colonnes d'une ligne d'instruction :
   offset      Offset en unités de code, hexadécimal.
@@ -481,7 +514,10 @@ Colonnes d'une ligne d'instruction :
               ou Owner->champ:Type. Un seul marqueur par instruction.
 
 En-tête de classe :
-  `== <descripteur> ==`, puis le nombre de méthodes sans code s'il y en a, puis
+  `== <descripteur> ==  [<dex name>]` — <dex name> is one of the <name>
+  values of the output header, without hash: between two builds, only the
+  output header changes.
+  Puis le nombre de méthodes sans code s'il y en a, puis
   une ligne par champ statique doté d'une valeur initiale :
     static <nom> : <type> = <valeur>
   Valeur lue dans l'encoded_array de static_values_off du class_def_item, apparié
@@ -510,6 +546,13 @@ En-tête de classe :
   --disasm-normalize s'applique aussi au nom, au type et à la valeur.
 
 En-tête de méthode :
+  <name><descriptor>
+              Method name and exact DEX descriptor (proto_id:
+              `(params)return`, full Dalvik type descriptors), no separator:
+              `a(JLandroid/content/Context;)V`. Together with the class
+              descriptor and the header's <name>/<sha256>, this is a method
+              anchor as is — except under --disasm-normalize, which rewrites
+              descriptors.
   regs / ins  registers_size et ins_size du code_item.
   fp          Empreinte d'opcodes — hachage des MNÉMONIQUES SEULS, calcul
               identique à --diff-dex. Deux méthodes de même fp ont la même
@@ -587,12 +630,22 @@ mod tests {
         }
     }
 
+    fn classes_dex() -> DexOrigin {
+        DexOrigin {
+            dex: "classes.dex".into(),
+            dex_sha256: "a".repeat(64),
+        }
+    }
+
     #[test]
     fn static_values_sit_under_the_class_header() {
         let report = DisasmReport {
             input: String::new(),
+            dexes: vec![classes_dex()],
             classes: vec![ClassDisasm {
                 descriptor: "Lalxu/taw/ce/dw6cyh;".into(),
+                dex: Some("classes.dex".into()),
+                dex_sha256: Some("a".repeat(64)),
                 statics: vec![StaticInit {
                     name: "a".into(),
                     typ: "Ljava/lang/String;".into(),
@@ -605,10 +658,45 @@ mod tests {
         };
         let text = render(&report);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "== Lalxu/taw/ce/dw6cyh; ==");
+        assert_eq!(lines[0], format!("; dex classes.dex {}", "a".repeat(64)));
+        assert_eq!(lines[1], "");
+        assert_eq!(lines[2], "== Lalxu/taw/ce/dw6cyh; ==  [classes.dex]");
         assert_eq!(
-            lines[1],
+            lines[3],
             "   static a : Ljava/lang/String; = \"93hjbo029kfjsv79emkcxsfqu80kr5wb\""
+        );
+    }
+
+    #[test]
+    fn method_line_carries_the_full_dex_descriptor() {
+        let report = DisasmReport {
+            input: String::new(),
+            dexes: vec![classes_dex()],
+            classes: vec![ClassDisasm {
+                descriptor: "Lcom/x/R;".into(),
+                dex: Some("classes.dex".into()),
+                dex_sha256: Some("a".repeat(64)),
+                statics: Vec::new(),
+                methods: vec![MethodDisasm {
+                    name: "a".into(),
+                    descriptor: "(JLandroid/content/Context;)V".into(),
+                    registers_size: 3,
+                    ins_size: 3,
+                    fingerprint: 0,
+                    insns: Vec::new(),
+                }],
+                codeless: 0,
+            }],
+            scanned: 1,
+        };
+        let text = render(&report);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("; dex classes.dex "), "{}", lines[0]);
+        assert_eq!(lines[2], "== Lcom/x/R; ==  [classes.dex]");
+        assert!(
+            lines[4].starts_with("  a(JLandroid/content/Context;)V   regs=3 ins=3  fp="),
+            "{}",
+            lines[4]
         );
     }
 }

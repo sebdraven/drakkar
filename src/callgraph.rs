@@ -1,12 +1,13 @@
 //! Tranche du graphe d'appel autour d'une méthode (`--callgraph`).
 use crate::bulk::{OrphanRoots, RootsMode};
-use crate::cfg::{SliceDirection, SliceEdge, SliceSide};
+use crate::cfg::{descriptor_matches, SliceDirection, SliceEdge, SliceSide};
+use crate::model::{ApkFeatures, DexOrigin, MethodRef};
 use crate::parser::xapk::ContainerInfo;
 use crate::parser::ParsedApk;
 use anyhow::{bail, Result};
 use petgraph::graph::NodeIndex;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 pub const MAX_ROOT_PATHS: usize = 10;
 
@@ -101,12 +102,24 @@ pub struct QueryInfo {
     pub max_nodes: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DescriptorForm {
+    Full,
+    Shorty,
+}
+
 #[derive(Debug, Serialize)]
 pub struct MethodInfo {
     pub signature: String,
     pub class: String,
     pub name: String,
     pub descriptor: String,
+    pub descriptor_form: DescriptorForm,
+    pub dex: Option<String>,
+    pub dex_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shadowed_in: Vec<DexOrigin>,
 }
 
 #[derive(Debug, Serialize)]
@@ -129,10 +142,8 @@ pub struct RootsInfo {
 
 #[derive(Debug, Serialize)]
 pub struct ReportNode {
-    pub signature: String,
-    pub class: String,
-    pub name: String,
-    pub descriptor: String,
+    #[serde(flatten)]
+    pub method: MethodInfo,
     pub distance: i64,
     pub side: SliceSide,
     pub root_stage: Option<RootStage>,
@@ -158,6 +169,82 @@ pub struct CallgraphReport {
     pub counts: Counts,
     pub truncated: bool,
     pub frontier_remaining: usize,
+}
+
+/// Methods defined by the DEX files read: (class, name) -> exact descriptors,
+/// sorted and unique; plus the origin DEX of each class.
+struct Defined<'a> {
+    descriptors: HashMap<&'a str, HashMap<&'a str, Vec<&'a str>>>,
+    origins: &'a HashMap<String, Vec<DexOrigin>>,
+}
+
+impl<'a> Defined<'a> {
+    fn new(f: &'a ApkFeatures) -> Self {
+        let mut descriptors: HashMap<&str, HashMap<&str, Vec<&str>>> = HashMap::new();
+        for m in &f.methods {
+            descriptors
+                .entry(m.class.as_str())
+                .or_default()
+                .entry(m.name.as_str())
+                .or_default()
+                .push(m.descriptor.as_str());
+        }
+        for d in descriptors.values_mut().flat_map(HashMap::values_mut) {
+            d.sort_unstable();
+            d.dedup();
+        }
+        Defined {
+            descriptors,
+            origins: &f.class_origins,
+        }
+    }
+
+    fn of(&self, class: &str, name: &str) -> Option<&Vec<&'a str>> {
+        self.descriptors.get(class)?.get(name)
+    }
+
+    /// The defined descriptor if it is unique and compatible with the graph's,
+    /// otherwise the graph's.
+    fn descriptor(&self, m: &MethodRef) -> (String, DescriptorForm) {
+        let defs = self.of(&m.class, &m.name);
+        let descriptor = match defs.map(Vec::as_slice) {
+            Some([only]) if descriptor_matches(&m.descriptor, only) => only.to_string(),
+            _ => m.descriptor.clone(),
+        };
+        let form = if defs.is_some_and(|d| d.contains(&descriptor.as_str())) {
+            DescriptorForm::Full
+        } else {
+            DescriptorForm::Shorty
+        };
+        (descriptor, form)
+    }
+
+    fn signature(&self, m: &MethodRef) -> String {
+        format!("{}->{}{}", m.class, m.name, self.descriptor(m).0)
+    }
+
+    fn is_defined(&self, m: &MethodRef) -> bool {
+        self.of(&m.class, &m.name).is_some()
+    }
+
+    fn info(&self, m: &MethodRef) -> MethodInfo {
+        let (descriptor, descriptor_form) = self.descriptor(m);
+        let origins: &[DexOrigin] = if self.is_defined(m) {
+            self.origins.get(&m.class).map_or(&[][..], Vec::as_slice)
+        } else {
+            &[]
+        };
+        MethodInfo {
+            signature: format!("{}->{}{}", m.class, m.name, descriptor),
+            class: m.class.clone(),
+            name: m.name.clone(),
+            descriptor,
+            descriptor_form,
+            dex: origins.first().map(|o| o.dex.clone()),
+            dex_sha256: origins.first().map(|o| o.dex_sha256.clone()),
+            shadowed_in: origins.iter().skip(1).cloned().collect(),
+        }
+    }
 }
 
 /// Étage le plus précoce où chaque nœud est racine.
@@ -192,38 +279,29 @@ pub fn build(
     let exact = cg.resolve_exact(&query.class, &query.name, query.descriptor.as_deref());
     let stages = root_stages(roots);
 
-    let defined: HashSet<(&str, &str)> = parsed
-        .features
-        .methods
-        .iter()
-        .map(|m| (m.class.as_str(), m.name.as_str()))
-        .collect();
-    let mut defined_descriptors: Vec<String> = parsed
-        .features
-        .methods
-        .iter()
-        .filter(|m| m.class == query.class && m.name == query.name)
-        .map(|m| m.descriptor.clone())
-        .collect();
-    defined_descriptors.sort();
-    defined_descriptors.dedup();
+    let defined = Defined::new(&parsed.features);
+    let defined_descriptors: Vec<String> = defined
+        .of(&query.class, &query.name)
+        .map(|d| d.iter().map(|s| s.to_string()).collect())
+        .unwrap_or_default();
 
     let slice = cg.slice(&exact.nodes, p.depth, p.direction, p.max_nodes);
     let reach = cg.root_paths(&exact.nodes, &roots.all, MAX_ROOT_PATHS);
     let target_root_stage = exact.nodes.iter().find_map(|n| stages.get(n).copied());
 
+    // Two graph signatures differ before their `(`: swapping the descriptor
+    // keeps the order of nodes, edges and roots.paths.
+    let renamed: HashMap<String, String> = cg
+        .graph
+        .node_weights()
+        .map(|m| (m.signature(), defined.signature(m)))
+        .collect();
+    let resign = |s: String| renamed.get(&s).cloned().unwrap_or(s);
+
     let target_nodes: Vec<MethodInfo> = exact
         .nodes
         .iter()
-        .map(|&n| {
-            let m = &cg.graph[n];
-            MethodInfo {
-                signature: m.signature(),
-                class: m.class.clone(),
-                name: m.name.clone(),
-                descriptor: m.descriptor.clone(),
-            }
-        })
+        .map(|&n| defined.info(&cg.graph[n]))
         .collect();
 
     let mut by_distance: BTreeMap<i64, usize> = BTreeMap::new();
@@ -232,18 +310,29 @@ pub fn build(
         .into_iter()
         .map(|n| {
             *by_distance.entry(n.distance).or_insert(0) += 1;
-            let external = !defined.contains(&(n.class.as_str(), n.name.as_str()));
+            let m = &cg.graph[n.index];
             ReportNode {
                 root_stage: stages.get(&n.index).copied(),
-                external,
-                signature: n.signature,
-                class: n.class,
-                name: n.name,
-                descriptor: n.descriptor,
+                external: !defined.is_defined(m),
+                method: defined.info(m),
                 distance: n.distance,
                 side: n.side,
             }
         })
+        .collect();
+    let edges: Vec<SliceEdge> = slice
+        .edges
+        .into_iter()
+        .map(|e| SliceEdge {
+            from: resign(e.from),
+            to: resign(e.to),
+            callsite_offset: e.callsite_offset,
+        })
+        .collect();
+    let paths: Vec<Vec<String>> = reach
+        .paths
+        .into_iter()
+        .map(|p| p.into_iter().map(&resign).collect())
         .collect();
 
     CallgraphReport {
@@ -267,15 +356,15 @@ pub fn build(
             target_is_root: target_root_stage.is_some(),
             target_root_stage,
             reachable_from_roots: reach.reachable,
-            paths: reach.paths,
+            paths,
         },
         counts: Counts {
             nodes: nodes.len(),
-            edges: slice.edges.len(),
+            edges: edges.len(),
             by_distance,
         },
         nodes,
-        edges: slice.edges,
+        edges,
         truncated: slice.truncated,
         frontier_remaining: slice.frontier_remaining,
     }
@@ -305,7 +394,7 @@ fn edge_levels(r: &CallgraphReport) -> BTreeMap<i64, usize> {
     let dist: HashMap<&str, i64> = r
         .nodes
         .iter()
-        .map(|n| (n.signature.as_str(), n.distance))
+        .map(|n| (n.method.signature.as_str(), n.distance))
         .collect();
     let mut levels = BTreeMap::new();
     for e in &r.edges {
@@ -316,6 +405,19 @@ fn edge_levels(r: &CallgraphReport) -> BTreeMap<i64, usize> {
         *levels.entry(level).or_insert(0) += 1;
     }
     levels
+}
+
+/// `  [classes.dex]`, or `  [classes.dex; shadows classes3.dex]`; empty for an
+/// external node.
+fn dex_suffix(n: &MethodInfo) -> String {
+    let Some(dex) = &n.dex else {
+        return String::new();
+    };
+    if n.shadowed_in.is_empty() {
+        return format!("  [{dex}]");
+    }
+    let shadowed: Vec<&str> = n.shadowed_in.iter().map(|o| o.dex.as_str()).collect();
+    format!("  [{dex}; shadows {}]", shadowed.join(", "))
 }
 
 pub fn render_text(r: &CallgraphReport) -> String {
@@ -336,7 +438,11 @@ pub fn render_text(r: &CallgraphReport) -> String {
 
     out.push(String::from("\nCible"));
     match r.target.nodes.first() {
-        Some(n) => out.push(format!("  nœud              {}", n.signature)),
+        Some(n) => out.push(format!(
+            "  nœud              {}{}",
+            n.signature,
+            dex_suffix(n)
+        )),
         None => out.push(String::from(
             "  nœud              INTROUVABLE dans le graphe",
         )),
@@ -456,16 +562,14 @@ CIBLE
 target.found          La méthode est un nœud du graphe. Résolution EXACTE : égalité de la classe
                       et du nom, aucune sous-chaîne (contrairement à --probe). Au plus un nœud,
                       puisque la clé est classe->nom.
-target.nodes          Le nœud résolu : signature, classe, nom, descripteur. Le descripteur est
-                      celui de la PREMIÈRE apparition de la méthode dans le graphe : forme exacte
-                      si elle est d'abord apparue comme appelante, paramètres en shorty (objets et
-                      tableaux réduits à L, retour exact) si elle est d'abord apparue comme
-                      appelée. Vrai de chaque nœud de la sortie.
+target.nodes          The resolved node, with the same fields as a node in nodes except
+                      distance, side, root_stage and external (see NŒUDS).
 target.descriptor_matches
                       null    la requête n'avait pas de descripteur, ou la cible est introuvable.
-                      true    le descripteur demandé est celui du nœud, ou s'y réduit une fois ses
-                              paramètres ramenés en shorty. Dans ce second cas, deux surcharges qui
-                              ne diffèrent que par des types objet sont indiscernables.
+                      true    the requested descriptor is the one the graph kept for the node (see
+                              descriptor), or reduces to it once its parameters are brought to
+                              shorty. In that second case, two overloads differing only by object
+                              types are indistinguishable.
                       false   ni l'un ni l'autre. Ne dit PAS que la surcharge demandée n'existe
                               pas : le nœud fusionne les surcharges et n'en porte qu'un descripteur.
 target.overloads_merged
@@ -505,8 +609,41 @@ roots.paths           Au plus 10 chemins, un par racine, racines les plus proche
                       distance égale, ordre des signatures). Chaque chemin est le plus court
                       depuis sa racine et peut traverser des nœuds hors de la tranche. Une cible
                       racine a pour chemin [cible].
+                      Elements are signatures, built like the nodes' signature field.
 
 NŒUDS
+signature             <class>-><name><descriptor>. The same string is used as from / to in edges
+                      and as an element of roots.paths: joins are exact string equality.
+descriptor            If the class and name have exactly ONE descriptor defined by the DEX files
+                      read (see target.defined_descriptors), and the descriptor kept by the graph
+                      is that one or reduces to it in shorty: that defined, full descriptor.
+                      Otherwise — external node, merged overloads, or a graph descriptor that does
+                      not reduce to it (inherited method referenced through a subclass defining
+                      another overload) — the descriptor kept by the graph: the one from the
+                      method's FIRST appearance, exact if it first appeared as a caller,
+                      parameters in shorty (objects and arrays reduced to L, exact return) if it
+                      first appeared as a callee.
+descriptor_form       full     descriptor is one of the exact descriptors the DEX files read define
+                               for this class and name. With a single definition, it is an
+                               anchor's `method` as is; with several (merged overloads), it is
+                               one of them, without saying which one the edges target.
+                      shorty   any other case: descriptor taken from an invoke-* instruction,
+                               parameters in shorty. An external node is always shorty, even when,
+                               lacking object or array parameters, the shorty form equals the full
+                               form.
+dex                   DEX defining the node's class: archive entry name, verbatim
+                      (`classes2.dex`, `/` not flattened), or path of the raw DEX given as
+                      argument. For an XAPK the DEX comes from the base APK: this is the entry
+                      name inside that base (whose SHA-256 is input.container.base_sha256), not
+                      inside the container. If several DEX files define the class, the first in
+                      ART load order: classes.dex, classes2.dex, classes3.dex…; a name outside
+                      that sequence (classes1.dex, classes02.dex…) comes after, by name. null for
+                      an external node.
+dex_sha256            Full SHA-256 (64 lowercase hex) of the bytes of the DEX named by dex. null
+                      for an external node.
+shadowed_in           Present only when more than one DEX defines the class: the other DEX files
+                      defining it, {dex, dex_sha256}, in the same order. The definition in dex
+                      shadows these.
 distance              Sauts d'appel jusqu'à la cible, par le plus court chemin dans le sens
                       considéré : négatif côté appelants (-1 = appelle directement la cible),
                       positif côté appelés (+1 = appelé directement par la cible), 0 pour la cible.
@@ -520,9 +657,11 @@ external              Aucune méthode de cette classe et de ce nom n'est défini
                       framework, bibliothèque absente, DEX d'un split ou chargé à l'exécution — ou
                       méthode héritée référencée via une sous-classe (voir CE QU'EST UNE ARÊTE).
                       Un nœud external n'a jamais d'arête sortante.
+                      An external node never has dex or dex_sha256.
 
 ARÊTES
 from, to              Signatures de l'appelant et de l'appelé.
+                      Identical to the signature field of their nodes.
 callsite_offset       Offset de l'instruction invoke-* dans le code de l'appelant, en OCTETS depuis
                       le début de insns : le même que la première colonne de --disasm, ici en
                       décimal (--disasm l'imprime en hexadécimal). Diviser par 2 pour l'adresse en
@@ -546,6 +685,8 @@ frontier_remaining    À la coupure, nombre de nœuds distincts non retenus, voi
                       frontière. 0 si truncated=false.
 
 SORTIE TEXTE
+Target node line: signature, then `[<dex>]` if the target is defined, or
+`[<dex>; shadows <dex>, …]` if its class has shadowed_in. Nothing for an external target.
 Colonne arêtes : chaque arête est comptée une fois, au niveau de son extrémité la plus éloignée de
 la cible (en valeur absolue ; à égalité, celui de l'appelant).
 
@@ -555,6 +696,189 @@ found=false n'est pas une erreur : code de sortie 0, nodes et edges vides, raiso
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cfg::CallGraph;
+    use sha2::{Digest, Sha256};
+
+    const RECEIVER: &str = "Lcom/x/R;";
+    const LAMBDA_FULL: &str = "Lcom/x/R;->lambda$onReceive$0(JLandroid/content/Context;)V";
+    const ON_RECEIVE: &str =
+        "Lcom/x/R;->onReceive(Landroid/content/Context;Landroid/content/Intent;)V";
+    const LOG_D: &str = "Landroid/util/Log;->d(LL)I";
+
+    fn mref(class: &str, name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            class: class.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    fn origin(dex: &str) -> DexOrigin {
+        DexOrigin {
+            dex: dex.into(),
+            dex_sha256: format!("{:x}", Sha256::digest(dex.as_bytes())),
+        }
+    }
+
+    /// `Lcom/x/R;` defined in classes.dex and classes2.dex. The lambda only
+    /// appears in the graph as a callee, hence as shorty `(JL)V`.
+    fn report() -> CallgraphReport {
+        let on_receive = mref(
+            RECEIVER,
+            "onReceive",
+            "(Landroid/content/Context;Landroid/content/Intent;)V",
+        );
+        let lambda_full = mref(
+            RECEIVER,
+            "lambda$onReceive$0",
+            "(JLandroid/content/Context;)V",
+        );
+        let mut call_graph = CallGraph::new();
+        call_graph.add_call(
+            on_receive.clone(),
+            mref(RECEIVER, "lambda$onReceive$0", "(JL)V"),
+            4,
+        );
+        call_graph.add_call(
+            lambda_full.clone(),
+            mref("Landroid/util/Log;", "d", "(LL)I"),
+            8,
+        );
+
+        let mut features = ApkFeatures::default();
+        for _ in 0..2 {
+            features.methods.push(on_receive.clone());
+            features.methods.push(lambda_full.clone());
+        }
+        features.class_origins.insert(
+            RECEIVER.into(),
+            vec![origin("classes.dex"), origin("classes2.dex")],
+        );
+        let parsed = ParsedApk {
+            features,
+            call_graph,
+        };
+        let root = parsed
+            .call_graph
+            .resolve_exact(RECEIVER, "onReceive", None)
+            .nodes;
+        let roots = OrphanRoots {
+            mode: RootsMode::Heuristic,
+            base: root.clone(),
+            with_dyn: root.clone(),
+            with_ui: root.clone(),
+            all: root,
+        };
+        let method = "Lcom/x/R;->lambda$onReceive$0";
+        build(
+            &parsed,
+            &roots,
+            method,
+            &MethodQuery::parse(method).unwrap(),
+            SliceParams {
+                depth: 2,
+                direction: SliceDirection::Both,
+                max_nodes: 100,
+            },
+            InputInfo {
+                path: "x.apk".into(),
+                sha256: "0".repeat(64),
+                container: None,
+            },
+        )
+    }
+
+    fn node<'r>(r: &'r CallgraphReport, signature: &str) -> &'r ReportNode {
+        r.nodes
+            .iter()
+            .find(|n| n.method.signature == signature)
+            .unwrap_or_else(|| panic!("{signature} missing from nodes"))
+    }
+
+    #[test]
+    fn defined_node_carries_dex_and_sha256() {
+        let r = report();
+        let n = node(&r, LAMBDA_FULL);
+        assert!(!n.external);
+        assert_eq!(n.method.dex.as_deref(), Some("classes.dex"));
+        let sha = n.method.dex_sha256.as_deref().unwrap();
+        assert_eq!(sha.len(), 64);
+        assert!(sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(sha, origin("classes.dex").dex_sha256);
+    }
+
+    #[test]
+    fn external_node_has_no_dex() {
+        let r = report();
+        let n = node(&r, LOG_D);
+        assert!(n.external);
+        assert_eq!(n.method.dex, None);
+        assert_eq!(n.method.dex_sha256, None);
+        assert!(n.method.shadowed_in.is_empty());
+        assert_eq!(n.method.descriptor_form, DescriptorForm::Shorty);
+
+        let json = serde_json::to_value(&r).unwrap();
+        let log = json["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["signature"] == LOG_D)
+            .unwrap();
+        assert!(log["dex"].is_null());
+        assert!(log.get("shadowed_in").is_none());
+    }
+
+    #[test]
+    fn unique_descriptor_callee_is_full_everywhere() {
+        let r = report();
+        let n = node(&r, LAMBDA_FULL);
+        assert_eq!(n.method.descriptor, "(JLandroid/content/Context;)V");
+        assert_eq!(n.method.descriptor_form, DescriptorForm::Full);
+        assert_eq!(r.target.nodes[0].signature, LAMBDA_FULL);
+        assert_eq!(r.target.nodes[0].descriptor_form, DescriptorForm::Full);
+
+        assert!(r
+            .edges
+            .iter()
+            .any(|e| e.from == ON_RECEIVE && e.to == LAMBDA_FULL));
+        assert!(r
+            .edges
+            .iter()
+            .any(|e| e.from == LAMBDA_FULL && e.to == LOG_D));
+        let signatures: Vec<&str> = r
+            .nodes
+            .iter()
+            .map(|n| n.method.signature.as_str())
+            .collect();
+        for e in &r.edges {
+            assert!(signatures.contains(&e.from.as_str()), "{}", e.from);
+            assert!(signatures.contains(&e.to.as_str()), "{}", e.to);
+        }
+        assert_eq!(
+            r.roots.paths,
+            vec![vec![ON_RECEIVE.to_string(), LAMBDA_FULL.to_string()]]
+        );
+        assert!(!render_text(&r).contains("(JL)V"));
+    }
+
+    #[test]
+    fn class_in_two_dex_keeps_first_and_shadows_other() {
+        let r = report();
+        let n = node(&r, LAMBDA_FULL);
+        assert_eq!(n.method.dex.as_deref(), Some("classes.dex"));
+        assert_eq!(n.method.shadowed_in, vec![origin("classes2.dex")]);
+        assert!(render_text(&r).contains(&format!(
+            "{LAMBDA_FULL}  [classes.dex; shadows classes2.dex]"
+        )));
+
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            json["target"]["nodes"][0]["shadowed_in"][0]["dex"],
+            "classes2.dex"
+        );
+    }
 
     #[test]
     fn requete_avec_et_sans_descripteur() {

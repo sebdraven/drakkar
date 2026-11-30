@@ -804,7 +804,7 @@ fn render_class<'a>(
                     slot = Some(dasm_methods.len());
                     dasm_methods.push(MethodDisasm {
                         name: m.name.to_string(),
-                        params: m.params.to_vec(),
+                        descriptor: crate::parser::dex::descriptor_of(m),
                         registers_size: code.registers_size,
                         ins_size: code.ins_size,
                         fingerprint: fp,
@@ -910,8 +910,11 @@ fn render_class<'a>(
     let header = usize::from(codeless > 0) + statics.len();
     out.dasm = disasm::render(&DisasmReport {
         input: String::new(),
+        dexes: Vec::new(),
         classes: vec![ClassDisasm {
             descriptor: class.descriptor.to_string(),
+            dex: None,
+            dex_sha256: None,
             statics,
             methods: dasm_methods,
             codeless,
@@ -1466,6 +1469,8 @@ classes/<id>.class.java
 classes/<id>.dasm
   Rendu de --disasm pour la classe seule, valeurs statiques comprises sous
   l'en-tête. Une méthode dont le code ne se décode pas n'y figure pas.
+  No `; dex` line and no `[<dex name>]` suffix: the class's DEX is the dex
+  field of its index.json entry, its SHA-256 is in bundle.json dex_files.
 
 Fidélité du Java — banc de mesure du décompilateur
   classes/<id>.java est relu par tree-sitter-java (grammaire tolérante),
@@ -1859,7 +1864,7 @@ mod tests {
     fn method(name: &str, insns: usize) -> MethodDisasm {
         MethodDisasm {
             name: name.to_string(),
-            params: vec!["I".to_string()],
+            descriptor: "(I)V".to_string(),
             registers_size: 2,
             ins_size: 1,
             fingerprint: 0,
@@ -1878,8 +1883,11 @@ mod tests {
     fn bornes_dasm_suivent_le_rendu_de_disasm() {
         let rendered = disasm::render(&DisasmReport {
             input: String::new(),
+            dexes: Vec::new(),
             classes: vec![ClassDisasm {
                 descriptor: "La;".to_string(),
+                dex: None,
+                dex_sha256: None,
                 statics: Vec::new(),
                 methods: vec![method("a", 2), method("b", 0), method("c", 3)],
                 codeless: 1,
@@ -1913,8 +1921,11 @@ mod tests {
         ];
         let rendered = disasm::render(&DisasmReport {
             input: String::new(),
+            dexes: Vec::new(),
             classes: vec![ClassDisasm {
                 descriptor: "La;".to_string(),
+                dex: None,
+                dex_sha256: None,
                 statics,
                 methods: vec![method("m", 1)],
                 codeless: 1,
