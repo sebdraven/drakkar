@@ -2,7 +2,7 @@
 use crate::model::MethodRef;
 use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::unionfind::UnionFind;
-use petgraph::visit::Bfs;
+use petgraph::visit::{Bfs, EdgeRef};
 use petgraph::Direction;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -315,6 +315,184 @@ impl CallGraph {
                 want.contains(&(m.class.as_str(), m.name.as_str()))
             })
             .collect()
+    }
+
+    /// Résolution EXACTE : égalité sur `class` et `name`, sans sous-chaîne
+    /// (contrairement à `has_api` / `reachability`). La clé étant class->name,
+    /// au plus un nœud.
+    pub fn resolve_exact(&self, class: &str, name: &str, descriptor: Option<&str>) -> ExactTarget {
+        let nodes: Vec<NodeIndex> = self
+            .graph
+            .node_indices()
+            .filter(|&n| {
+                let m = &self.graph[n];
+                m.class == class && m.name == name
+            })
+            .collect();
+        let hit = |d: &str| {
+            nodes
+                .iter()
+                .any(|&n| descriptor_matches(&self.graph[n].descriptor, d))
+        };
+        let descriptor_matches = descriptor.filter(|_| !nodes.is_empty()).map(hit);
+        ExactTarget {
+            nodes,
+            descriptor_matches,
+        }
+    }
+
+    /// Tranche autour de `targets` (distance 0) : BFS borné à `depth` sauts,
+    /// dans le ou les sens demandés, arrêté à `max_nodes` nœuds retenus (cibles
+    /// comprises). Arêtes : toutes celles entre nœuds retenus, une par call site.
+    pub fn slice(
+        &self,
+        targets: &[NodeIndex],
+        depth: usize,
+        direction: SliceDirection,
+        max_nodes: usize,
+    ) -> Slice {
+        let walks = direction.walks();
+        let target_set: HashSet<NodeIndex> = targets.iter().copied().collect();
+        let mut kept: HashSet<NodeIndex> = target_set.clone();
+        // [0] = distances côté appelants, [1] = côté appelés ; sert aussi d'ensemble vu.
+        let mut dist: [HashMap<NodeIndex, usize>; 2] = [HashMap::new(), HashMap::new()];
+        let mut queue: VecDeque<(NodeIndex, Direction, usize)> = VecDeque::new();
+        for &t in targets {
+            for &w in walks {
+                if dist[side_ix(w)].insert(t, 0).is_none() {
+                    queue.push_back((t, w, 0));
+                }
+            }
+        }
+
+        let mut cut: Option<(NodeIndex, Direction, usize)> = None;
+        'bfs: while let Some((cur, w, k)) = queue.pop_front() {
+            if k >= depth {
+                continue;
+            }
+            let ix = side_ix(w);
+            for nb in self.graph.neighbors_directed(cur, w) {
+                if dist[ix].contains_key(&nb) {
+                    continue;
+                }
+                if !kept.contains(&nb) {
+                    if kept.len() >= max_nodes {
+                        cut = Some((cur, w, k));
+                        break 'bfs;
+                    }
+                    kept.insert(nb);
+                }
+                dist[ix].insert(nb, k + 1);
+                queue.push_back((nb, w, k + 1));
+            }
+        }
+
+        let truncated = cut.is_some();
+        let frontier_remaining = if truncated {
+            let mut frontier: HashSet<NodeIndex> = HashSet::new();
+            for (n, w, k) in cut.into_iter().chain(queue) {
+                if k >= depth {
+                    continue;
+                }
+                for nb in self.graph.neighbors_directed(n, w) {
+                    if !kept.contains(&nb) {
+                        frontier.insert(nb);
+                    }
+                }
+            }
+            frontier.len()
+        } else {
+            0
+        };
+
+        let mut nodes: Vec<SliceNode> = Vec::with_capacity(kept.len());
+        for &n in &kept {
+            let (distance, side) = if target_set.contains(&n) {
+                (0, SliceSide::Target)
+            } else {
+                match (dist[0].get(&n), dist[1].get(&n)) {
+                    (Some(&c), Some(&e)) if c <= e => (-(c as i64), SliceSide::Both),
+                    (Some(_), Some(&e)) => (e as i64, SliceSide::Both),
+                    (Some(&c), None) => (-(c as i64), SliceSide::Caller),
+                    (None, Some(&e)) => (e as i64, SliceSide::Callee),
+                    (None, None) => continue,
+                }
+            };
+            let m = &self.graph[n];
+            nodes.push(SliceNode {
+                index: n,
+                signature: m.signature(),
+                class: m.class.clone(),
+                name: m.name.clone(),
+                descriptor: m.descriptor.clone(),
+                distance,
+                side,
+            });
+        }
+        nodes.sort_by(|a, b| {
+            a.distance
+                .cmp(&b.distance)
+                .then_with(|| a.signature.cmp(&b.signature))
+        });
+
+        let mut edges: Vec<SliceEdge> = Vec::new();
+        for &n in &kept {
+            for e in self.graph.edges_directed(n, Direction::Outgoing) {
+                if kept.contains(&e.target()) {
+                    edges.push(SliceEdge {
+                        from: self.graph[n].signature(),
+                        to: self.graph[e.target()].signature(),
+                        callsite_offset: e.weight().offset,
+                    });
+                }
+            }
+        }
+        edges.sort_by(|a, b| {
+            a.from
+                .cmp(&b.from)
+                .then_with(|| a.to.cmp(&b.to))
+                .then_with(|| a.callsite_offset.cmp(&b.callsite_offset))
+        });
+
+        Slice {
+            nodes,
+            edges,
+            truncated,
+            frontier_remaining,
+        }
+    }
+
+    /// Chemins racine -> cible sur des cibles déjà résolues (nœuds exacts) :
+    /// `reachable` sur toutes les racines, au plus `max_paths` chemins, racines
+    /// les plus proches d'abord. Un chemin par racine, le plus court, comme
+    /// `reachability`.
+    pub fn root_paths(
+        &self,
+        targets: &[NodeIndex],
+        roots: &[NodeIndex],
+        max_paths: usize,
+    ) -> Reachability {
+        let targets: HashSet<NodeIndex> = targets.iter().copied().collect();
+        if targets.is_empty() {
+            return Reachability {
+                reachable: false,
+                paths: Vec::new(),
+            };
+        }
+        let dist = self.reverse_bfs_dist(&targets);
+        let mut reaching: Vec<(u32, String, NodeIndex)> = roots
+            .iter()
+            .filter_map(|&r| dist.get(&r).map(|&d| (d, self.graph[r].signature(), r)))
+            .collect();
+        reaching.sort();
+        reaching.dedup_by_key(|x| x.2);
+        let reachable = !reaching.is_empty();
+        let paths = reaching
+            .into_iter()
+            .take(max_paths)
+            .filter_map(|(_, _, r)| self.bfs_path(r, &targets))
+            .collect();
+        Reachability { reachable, paths }
     }
 
     /// Nœuds `<clinit>` : initialiseurs statiques, exécutés par le runtime au
@@ -782,6 +960,142 @@ pub struct Reachability {
     pub paths: Vec<Vec<String>>,
 }
 
+/// Résultat de `resolve_exact`. `descriptor_matches` : `None` sans descripteur
+/// demandé ou sans nœud trouvé.
+#[derive(Debug, Clone)]
+pub struct ExactTarget {
+    pub nodes: Vec<NodeIndex>,
+    pub descriptor_matches: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SliceDirection {
+    Callers,
+    Callees,
+    Both,
+}
+
+impl SliceDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SliceDirection::Callers => "callers",
+            SliceDirection::Callees => "callees",
+            SliceDirection::Both => "both",
+        }
+    }
+
+    fn walks(self) -> &'static [Direction] {
+        match self {
+            SliceDirection::Callers => &[Direction::Incoming],
+            SliceDirection::Callees => &[Direction::Outgoing],
+            SliceDirection::Both => &[Direction::Incoming, Direction::Outgoing],
+        }
+    }
+}
+
+fn side_ix(w: Direction) -> usize {
+    match w {
+        Direction::Incoming => 0,
+        Direction::Outgoing => 1,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SliceSide {
+    Target,
+    Caller,
+    Callee,
+    Both,
+}
+
+impl SliceSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SliceSide::Target => "target",
+            SliceSide::Caller => "caller",
+            SliceSide::Callee => "callee",
+            SliceSide::Both => "both",
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SliceNode {
+    #[serde(skip)]
+    pub index: NodeIndex,
+    pub signature: String,
+    pub class: String,
+    pub name: String,
+    pub descriptor: String,
+    /// Négative côté appelants, positive côté appelés, 0 pour une cible.
+    pub distance: i64,
+    pub side: SliceSide,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SliceEdge {
+    pub from: String,
+    pub to: String,
+    pub callsite_offset: u64,
+}
+
+/// Résultat de `CallGraph::slice`. Nœuds triés par (distance, signature),
+/// arêtes par (from, to, callsite_offset).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Slice {
+    pub nodes: Vec<SliceNode>,
+    pub edges: Vec<SliceEdge>,
+    pub truncated: bool,
+    /// Nœuds distincts non retenus, voisins directs d'un nœud retenu dont
+    /// l'exploration restait à faire à la coupure. 0 sans coupure.
+    pub frontier_remaining: usize,
+}
+
+/// Le descripteur demandé correspond-il à celui d'un nœud ? Égalité stricte, ou
+/// égalité avec sa forme shorty : un nœud apparu d'abord comme appelé porte ses
+/// paramètres en shorty (cf. `dex_facade::shorty_params`).
+pub fn descriptor_matches(node: &str, query: &str) -> bool {
+    node == query || shorty_descriptor(query).is_some_and(|s| s == node)
+}
+
+/// `(Ljava/lang/String;[II)V` -> `(LLI)V` : objets et tableaux réduits à `L`,
+/// primitifs inchangés, retour conservé. `None` si la forme est invalide.
+fn shorty_descriptor(desc: &str) -> Option<String> {
+    let rest = desc.strip_prefix('(')?;
+    let (params, ret) = rest.split_once(')')?;
+    let mut out = String::from("(");
+    let mut chars = params.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            'Z' | 'B' | 'S' | 'C' | 'I' | 'J' | 'F' | 'D' => out.push(c),
+            'L' => {
+                chars.by_ref().find(|&x| x == ';')?;
+                out.push('L');
+            }
+            '[' => {
+                loop {
+                    match chars.next()? {
+                        '[' => continue,
+                        'L' => {
+                            chars.by_ref().find(|&x| x == ';')?;
+                            break;
+                        }
+                        'Z' | 'B' | 'S' | 'C' | 'I' | 'J' | 'F' | 'D' => break,
+                        _ => return None,
+                    }
+                }
+                out.push('L');
+            }
+            _ => return None,
+        }
+    }
+    out.push(')');
+    out.push_str(ret);
+    Some(out)
+}
+
 /// Résultat d'`orphan_audit` : nœuds hors R(M), groupés en composantes.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct OrphanReport {
@@ -1047,5 +1361,275 @@ mod tests {
         let comp = cg.component_closure(&roots);
         assert_eq!(comp.len(), 1);
         assert!(comp.contains("Lapp/MyService;"));
+    }
+
+    fn m(class: &str, name: &str) -> MethodRef {
+        MethodRef {
+            class: format!("Lapp/{class};"),
+            name: name.to_string(),
+            descriptor: "()V".to_string(),
+        }
+    }
+
+    fn sig(class: &str, name: &str) -> String {
+        m(class, name).signature()
+    }
+
+    /// R -> A -> T -> B -> C ; X -> T ; T -> B deux fois (4, 10) ; T -> A
+    /// (A vu des deux côtés à égalité) ; B -> D -> T (D appelant à 1, appelé à 2).
+    fn sample_graph() -> CallGraph {
+        let mut cg = CallGraph::new();
+        cg.add_call(m("R", "onCreate"), m("A", "a"), 0);
+        cg.add_call(m("A", "a"), m("T", "t"), 2);
+        cg.add_call(m("X", "x"), m("T", "t"), 6);
+        cg.add_call(m("T", "t"), m("B", "b"), 4);
+        cg.add_call(m("T", "t"), m("B", "b"), 10);
+        cg.add_call(m("B", "b"), m("C", "c"), 0);
+        cg.add_call(m("T", "t"), m("A", "a"), 8);
+        cg.add_call(m("B", "b"), m("D", "d"), 2);
+        cg.add_call(m("D", "d"), m("T", "t"), 0);
+        cg
+    }
+
+    fn target(cg: &CallGraph) -> Vec<NodeIndex> {
+        cg.resolve_exact("Lapp/T;", "t", None).nodes
+    }
+
+    fn by_sig(s: &Slice) -> HashMap<String, (i64, SliceSide)> {
+        s.nodes
+            .iter()
+            .map(|n| (n.signature.clone(), (n.distance, n.side)))
+            .collect()
+    }
+
+    #[test]
+    fn slice_profondeur_zero_ne_garde_que_la_cible() {
+        let cg = sample_graph();
+        let s = cg.slice(&target(&cg), 0, SliceDirection::Both, 500);
+        assert_eq!(s.nodes.len(), 1);
+        assert_eq!(s.nodes[0].signature, sig("T", "t"));
+        assert_eq!(s.nodes[0].distance, 0);
+        assert_eq!(s.nodes[0].side, SliceSide::Target);
+        assert!(s.edges.is_empty());
+        assert!(!s.truncated);
+        assert_eq!(s.frontier_remaining, 0);
+    }
+
+    #[test]
+    fn slice_appelants_profondeur_un() {
+        let cg = sample_graph();
+        let s = cg.slice(&target(&cg), 1, SliceDirection::Callers, 500);
+        let got = by_sig(&s);
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[&sig("A", "a")], (-1, SliceSide::Caller));
+        assert_eq!(got[&sig("X", "x")], (-1, SliceSide::Caller));
+        assert_eq!(got[&sig("D", "d")], (-1, SliceSide::Caller));
+        assert!(!got.contains_key(&sig("R", "onCreate")));
+        assert!(!got.contains_key(&sig("B", "b")));
+        // Toutes les arêtes entre nœuds retenus, T -> A compris.
+        assert_eq!(s.edges.len(), 4);
+    }
+
+    #[test]
+    fn slice_appeles_conserve_chaque_call_site() {
+        let cg = sample_graph();
+        let s = cg.slice(&target(&cg), 1, SliceDirection::Callees, 500);
+        let got = by_sig(&s);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[&sig("B", "b")], (1, SliceSide::Callee));
+        assert_eq!(got[&sig("A", "a")], (1, SliceSide::Callee));
+        let t_to_b: Vec<u64> = s
+            .edges
+            .iter()
+            .filter(|e| e.from == sig("T", "t") && e.to == sig("B", "b"))
+            .map(|e| e.callsite_offset)
+            .collect();
+        assert_eq!(t_to_b, vec![4, 10]);
+    }
+
+    #[test]
+    fn slice_appeles_profondeur_deux() {
+        let cg = sample_graph();
+        let s = cg.slice(&target(&cg), 2, SliceDirection::Callees, 500);
+        let got = by_sig(&s);
+        assert_eq!(got.len(), 5);
+        assert_eq!(got[&sig("C", "c")], (2, SliceSide::Callee));
+        assert_eq!(got[&sig("D", "d")], (2, SliceSide::Callee));
+        // Ordre stable : distance puis signature.
+        let order: Vec<(i64, &str)> = s
+            .nodes
+            .iter()
+            .map(|n| (n.distance, n.signature.as_str()))
+            .collect();
+        let mut sorted = order.clone();
+        sorted.sort();
+        assert_eq!(order, sorted);
+        let edges: Vec<(&str, &str, u64)> = s
+            .edges
+            .iter()
+            .map(|e| (e.from.as_str(), e.to.as_str(), e.callsite_offset))
+            .collect();
+        let mut sorted = edges.clone();
+        sorted.sort();
+        assert_eq!(edges, sorted);
+    }
+
+    #[test]
+    fn slice_deux_sens_noeud_vu_des_deux_cotes() {
+        let cg = sample_graph();
+        let s = cg.slice(&target(&cg), 1, SliceDirection::Both, 500);
+        let got = by_sig(&s);
+        assert_eq!(got[&sig("A", "a")], (-1, SliceSide::Both));
+        assert_eq!(got[&sig("B", "b")], (1, SliceSide::Callee));
+        // À profondeur 1, D n'est vu que comme appelant.
+        assert_eq!(got[&sig("D", "d")], (-1, SliceSide::Caller));
+
+        let s = cg.slice(&target(&cg), 2, SliceDirection::Both, 500);
+        let got = by_sig(&s);
+        assert_eq!(got.len(), 7);
+        assert_eq!(got[&sig("T", "t")], (0, SliceSide::Target));
+        // Appelant à 1, appelé à 2 : la plus petite valeur absolue.
+        assert_eq!(got[&sig("D", "d")], (-1, SliceSide::Both));
+        assert_eq!(got[&sig("R", "onCreate")], (-2, SliceSide::Caller));
+        assert_eq!(got[&sig("C", "c")], (2, SliceSide::Callee));
+        assert!(!s.truncated);
+    }
+
+    #[test]
+    fn slice_plafond_tronque_et_compte_la_frontiere() {
+        let mut cg = CallGraph::new();
+        for p in ["P1", "P2", "P3"] {
+            cg.add_call(m(p, "p"), m("T", "t"), 0);
+        }
+        let t = target(&cg);
+
+        let s = cg.slice(&t, 1, SliceDirection::Callers, 2);
+        assert_eq!(s.nodes.len(), 2);
+        assert!(s.truncated);
+        assert_eq!(s.frontier_remaining, 2);
+
+        let s = cg.slice(&t, 1, SliceDirection::Callers, 4);
+        assert_eq!(s.nodes.len(), 4);
+        assert!(!s.truncated);
+        assert_eq!(s.frontier_remaining, 0);
+    }
+
+    #[test]
+    fn resolution_exacte_sans_faux_positif_de_sous_chaine() {
+        let mut cg = CallGraph::new();
+        let run = MethodRef {
+            class: "Lapp/Target;".into(),
+            name: "run".into(),
+            descriptor: "(Ljava/lang/String;I)V".into(),
+        };
+        cg.add_call(run.clone(), m("Z", "z"), 0);
+        cg.add_call(
+            MethodRef {
+                class: "Lapp/Target;".into(),
+                name: "runX".into(),
+                descriptor: "()V".into(),
+            },
+            m("Z", "z"),
+            0,
+        );
+        cg.add_call(
+            MethodRef {
+                class: "Lapp/TargetImpl;".into(),
+                name: "run".into(),
+                descriptor: "()V".into(),
+            },
+            m("Z", "z"),
+            0,
+        );
+
+        let r = cg.resolve_exact("Lapp/Target;", "run", None);
+        assert_eq!(r.nodes.len(), 1);
+        assert_eq!(cg.graph[r.nodes[0]], run);
+        let empty = |c: &str, n: &str| cg.resolve_exact(c, n, None).nodes.is_empty();
+        assert!(empty("Lapp/Target;", "ru"));
+        assert!(empty("Lapp/Targ", "run"));
+        // `has_api`, lui, matche par sous-chaîne.
+        assert!(cg.has_api("Lapp/Target;->ru"));
+    }
+
+    #[test]
+    fn descriptor_matches_vrai_faux_null() {
+        let mut cg = CallGraph::new();
+        // Vue appelant : descripteur exact.
+        cg.add_call(
+            MethodRef {
+                class: "Lapp/T;".into(),
+                name: "run".into(),
+                descriptor: "(Ljava/lang/String;I)V".into(),
+            },
+            m("Z", "z"),
+            0,
+        );
+        // Vue appelé en premier : paramètres en shorty.
+        cg.add_call(
+            m("Y", "y"),
+            MethodRef {
+                class: "Lapp/S;".into(),
+                name: "go".into(),
+                descriptor: "(LI)V".into(),
+            },
+            0,
+        );
+
+        let exact = |c: &str, n: &str, d: Option<&str>| cg.resolve_exact(c, n, d);
+        assert_eq!(
+            exact("Lapp/T;", "run", Some("(Ljava/lang/String;I)V")).descriptor_matches,
+            Some(true)
+        );
+        assert_eq!(
+            exact("Lapp/T;", "run", Some("(I)V")).descriptor_matches,
+            Some(false)
+        );
+        assert_eq!(exact("Lapp/T;", "run", None).descriptor_matches, None);
+        assert_eq!(
+            exact("Lapp/S;", "go", Some("(Ljava/lang/String;I)V")).descriptor_matches,
+            Some(true)
+        );
+        assert_eq!(
+            exact("Lapp/S;", "go", Some("([II)V")).descriptor_matches,
+            Some(true)
+        );
+        assert_eq!(
+            exact("Lapp/S;", "go", Some("(JI)V")).descriptor_matches,
+            Some(false)
+        );
+        // Cible introuvable : rien à comparer.
+        assert_eq!(
+            exact("Lapp/Nope;", "run", Some("(I)V")).descriptor_matches,
+            None
+        );
+    }
+
+    #[test]
+    fn shorty_reduit_objets_et_tableaux() {
+        assert_eq!(
+            shorty_descriptor("(Ljava/lang/String;[I[[Lx/Y;J)Ljava/lang/Object;").as_deref(),
+            Some("(LLLJ)Ljava/lang/Object;")
+        );
+        assert_eq!(shorty_descriptor("()V").as_deref(), Some("()V"));
+        assert_eq!(shorty_descriptor("(Lx/Y)V"), None);
+        assert_eq!(shorty_descriptor("I)V"), None);
+    }
+
+    #[test]
+    fn chemins_racines_vers_cible_exacte() {
+        let cg = sample_graph();
+        let t = target(&cg);
+        let r = cg.resolve_exact("Lapp/R;", "onCreate", None).nodes;
+        let reach = cg.root_paths(&t, &r, 10);
+        assert!(reach.reachable);
+        assert_eq!(
+            reach.paths,
+            vec![vec![sig("R", "onCreate"), sig("A", "a"), sig("T", "t")]]
+        );
+        let c = cg.resolve_exact("Lapp/C;", "c", None).nodes;
+        let reach = cg.root_paths(&t, &c, 10);
+        assert!(!reach.reachable);
+        assert!(reach.paths.is_empty());
     }
 }
