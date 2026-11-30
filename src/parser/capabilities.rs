@@ -385,10 +385,12 @@ mod tests {
     fn class(descriptor: &str, method: &str, insns: Vec<Insn>) -> ClassDisasm {
         ClassDisasm {
             descriptor: descriptor.to_string(),
+            dex: None,
+            dex_sha256: None,
             statics: Vec::new(),
             methods: vec![MethodDisasm {
                 name: method.to_string(),
-                params: Vec::new(),
+                descriptor: "()V".to_string(),
                 registers_size: 4,
                 ins_size: 1,
                 fingerprint: 0,
@@ -402,6 +404,7 @@ mod tests {
         let sms = "Landroid/telephony/SmsManager;->sendTextMessage()";
         DisasmReport {
             input: String::new(),
+            dexes: Vec::new(),
             classes: vec![
                 class(
                     "Lcom/evil/A;",
