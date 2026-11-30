@@ -174,20 +174,22 @@ pub struct CallgraphReport {
 /// Methods defined by the DEX files read: (class, name) -> exact descriptors,
 /// sorted and unique; plus the origin DEX of each class.
 struct Defined<'a> {
-    descriptors: HashMap<(&'a str, &'a str), Vec<&'a str>>,
+    descriptors: HashMap<&'a str, HashMap<&'a str, Vec<&'a str>>>,
     origins: &'a HashMap<String, Vec<DexOrigin>>,
 }
 
 impl<'a> Defined<'a> {
     fn new(f: &'a ApkFeatures) -> Self {
-        let mut descriptors: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+        let mut descriptors: HashMap<&str, HashMap<&str, Vec<&str>>> = HashMap::new();
         for m in &f.methods {
             descriptors
-                .entry((m.class.as_str(), m.name.as_str()))
+                .entry(m.class.as_str())
+                .or_default()
+                .entry(m.name.as_str())
                 .or_default()
                 .push(m.descriptor.as_str());
         }
-        for d in descriptors.values_mut() {
+        for d in descriptors.values_mut().flat_map(HashMap::values_mut) {
             d.sort_unstable();
             d.dedup();
         }
@@ -198,7 +200,7 @@ impl<'a> Defined<'a> {
     }
 
     fn of(&self, class: &str, name: &str) -> Option<&Vec<&'a str>> {
-        self.descriptors.get(&(class, name))
+        self.descriptors.get(class)?.get(name)
     }
 
     /// The defined descriptor if it is unique and compatible with the graph's,
