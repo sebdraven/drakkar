@@ -50,7 +50,21 @@ pub struct ApkFeatures {
     /// Hiérarchie de classes du DEX : descripteur -> super-classe immédiate.
     /// Seules les classes DÉFINIES dans le DEX sont clés ; une chaîne s'arrête
     /// donc d'elle-même en sortant de l'application (`Landroid/app/Service;`).
-    /// Relevée par `parser::dex::extract`, consommée par `CallGraph::entrypoints`
-    /// pour rattacher les composants à leurs super-classes et sous-classes.
+    /// Relevée par `parser::dex::extract_bytes`, consommée par
+    /// `CallGraph::entrypoints` pour rattacher les composants à leurs
+    /// super-classes et sous-classes.
     pub superclasses: HashMap<String, String>,
+    /// DEX files defining each class, in ART load order (see
+    /// `parser::art_rank`). With more than one origin, the first shadows the
+    /// others.
+    #[serde(default)]
+    pub class_origins: HashMap<String, Vec<DexOrigin>>,
+}
+
+/// A DEX that was read: archive entry name (`classes2.dex`, not flattened), or
+/// path of a raw DEX; full SHA-256 of its bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DexOrigin {
+    pub dex: String,
+    pub dex_sha256: String,
 }
