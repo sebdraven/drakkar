@@ -436,7 +436,11 @@ pub fn render_text(r: &CallgraphReport) -> String {
 
     out.push(String::from("\nCible"));
     match r.target.nodes.first() {
-        Some(n) => out.push(format!("  nœud              {}{}", n.signature, dex_suffix(n))),
+        Some(n) => out.push(format!(
+            "  nœud              {}{}",
+            n.signature,
+            dex_suffix(n)
+        )),
         None => out.push(String::from(
             "  nœud              INTROUVABLE dans le graphe",
         )),
