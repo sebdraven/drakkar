@@ -65,6 +65,7 @@ pulls LIEF, a C++ build. Release binaries are built without it.
 | *(default)* | MITRE ATT&CK for Mobile detections, each with its evidence (declared permission, resolved API with its path from a manifest entry point, string, intimacy score). `--export-graph FILE` writes the call graph as NetworkX node-link JSON. |
 | `--capabilities [PATTERN…]` | invoke, `const-string` and `sget` sites matching capability patterns (accessibility, SMS, overlay, execution, DEX loading…). A site found is not proof of reachability. |
 | `--probe API` | is this API a node of the graph, and is it reachable from the roots — with the paths. |
+| `--callgraph METHOD` | the call-graph slice around one exact method: callers and callees up to a depth, one edge per call site with its offset, and the paths from the roots. See Call-graph slice. |
 | `--orphan-audit` | methods unreachable from the entry points, grouped in weakly connected components, over four root stages (manifest, dynamic, UI handlers, `<clinit>`). |
 | `--dyn-entrypoints` | components reached other than by a manifest declaration: `registerReceiver`, `startActivity`, `new Intent(ctx, X.class)`, `Class.forName`… |
 | `--reflection-inputs` | where the name of each reflection target comes from (constant, decryptable constant, runtime, parameter…). |
@@ -594,6 +595,61 @@ follows `--color auto|always|never` and `NO_COLOR`.
 Failures are never silent: each sample that fails is reported on stderr
 (`[FAIL]`, `[PANIC]`), and a part that cannot be read is recorded rather than
 omitted.
+
+## Call-graph slice
+
+```sh
+drakkar <APK|DEX> --callgraph 'Lcom/x/Y;->name(Ljava/lang/String;)V' --format json
+drakkar <APK|DEX> --callgraph 'Lcom/x/Y;->name' --callgraph-direction callers --callgraph-depth 3
+drakkar --callgraph --legend
+```
+
+The slice a reviewer checks a claim anchored on a Java method against, without
+drawing the graph by hand. `METHOD` is `Lcom/x/Y;->name(desc)ret` or
+`Lcom/x/Y;->name`, resolved **exactly** on class and name — no substring
+matching, unlike `--probe`. Input is an APK or a raw DEX, single mode only
+(`--bulk` is refused).
+
+| Option | Default | |
+|---|---|---|
+| `--callgraph-depth N` | `2` | call hops on each side of the target |
+| `--callgraph-direction callers\|callees\|both` | `both` | which side to walk |
+| `--callgraph-max-nodes N` | `500` | cap on retained nodes, target included; the slice is then marked `truncated` |
+
+`--format text` (default) prints a summary: target, nodes and edges per
+distance, truncation, roots and paths. `--format json` writes the full slice to
+stdout or `--json-out FILE`; `--format both` needs `--json-out`.
+
+```text
+{
+  "mode": "callgraph",
+  "input":   { "path", "sha256", "container"? },          // container: XAPK only
+  "query":   { "method", "depth", "direction", "max_nodes" },
+  "target":  { "found", "nodes": [{ "signature", "class", "name", "descriptor" }],
+               "descriptor_matches": true|false|null, "overloads_merged": true,
+               "defined_descriptors": [...] },
+  "roots":   { "roots_mode": "manifest"|"heuristic", "target_is_root",
+               "target_root_stage": "manifest"|"heuristic"|"dyn"|"ui"|"clinit"|null,
+               "reachable_from_roots", "paths": [[signature, ...], ...] },   // at most 10
+  "nodes":   [{ "signature", "class", "name", "descriptor", "distance",
+                "side": "target"|"caller"|"callee"|"both", "root_stage", "external" }],
+  "edges":   [{ "from", "to", "callsite_offset" }],
+  "counts":  { "nodes", "edges", "by_distance": { "-2": n, ... } },
+  "truncated": bool, "frontier_remaining": n
+}
+```
+
+Distances are negative on the caller side, positive on the callee side, 0 for
+the target. Every edge between retained nodes is kept, one per call site;
+`callsite_offset` is the byte offset of the `invoke-*` in the caller, the same
+value `--disasm` prints in hex. Nodes are keyed on `class->name`, so overloads
+are merged into one node. A target that is not a node of the graph is not an
+error: exit code 0, empty slice, reason on stderr.
+
+What an edge is, what the graph does not contain (virtual dispatch,
+framework callbacks, reflection, native, dynamically built calls), and every
+field above are defined by `--callgraph --legend`. No edge is not proof that no
+call exists.
 
 ## Bundle
 

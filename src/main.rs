@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
-use drakkar::{bulk, enrich, export, parser, rules::Engine};
+use drakkar::{bulk, callgraph, enrich, export, parser, rules::Engine};
 use std::path::PathBuf;
 
 /// Rendu des sorties d'inventaire (`--manifest`, `--cert`).
@@ -41,6 +41,27 @@ impl Format {
 enum NativeRoots {
     /// Toutes les fonctions exportées, runtime C/C++ exclu.
     Exports,
+}
+
+/// `--callgraph-direction`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CallgraphDirection {
+    /// Appelants seulement (distances négatives).
+    Callers,
+    /// Appelés seulement (distances positives).
+    Callees,
+    /// Les deux.
+    Both,
+}
+
+impl CallgraphDirection {
+    fn to_slice(self) -> drakkar::cfg::SliceDirection {
+        match self {
+            CallgraphDirection::Callers => drakkar::cfg::SliceDirection::Callers,
+            CallgraphDirection::Callees => drakkar::cfg::SliceDirection::Callees,
+            CallgraphDirection::Both => drakkar::cfg::SliceDirection::Both,
+        }
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -639,6 +660,30 @@ struct Cli {
     #[arg(long, value_name = "API")]
     probe: Option<String>,
 
+    /// Tranche du graphe d'appel autour d'UNE méthode : appelants et appelés
+    /// jusqu'à --callgraph-depth, avec l'offset de chaque call site, et chemins
+    /// depuis les racines (les mêmes que --orphan-audit). METHOD :
+    /// `Lcom/x/Y;->nom(desc)ret` ou `Lcom/x/Y;->nom`, résolu EXACTEMENT sur
+    /// classe + nom, sans sous-chaîne. Accepte un APK ou un DEX brut (reconnu au
+    /// contenu). Mode single ; résumé texte par défaut, --format json
+    /// disponible. --callgraph --legend définit chaque champ.
+    #[arg(long, value_name = "METHOD", num_args = 0..=1)]
+    callgraph: Option<Option<String>>,
+
+    /// (--callgraph) Profondeur maximale, en sauts d'appel, de chaque côté de la
+    /// cible. Défaut : 2.
+    #[arg(long, value_name = "N")]
+    callgraph_depth: Option<usize>,
+
+    /// (--callgraph) Sens du parcours. Défaut : both.
+    #[arg(long, value_enum, value_name = "SENS")]
+    callgraph_direction: Option<CallgraphDirection>,
+
+    /// (--callgraph) Plafond de nœuds retenus, cible comprise ; au-delà la
+    /// tranche est marquée tronquée. Défaut : 500.
+    #[arg(long, value_name = "N")]
+    callgraph_max_nodes: Option<usize>,
+
     /// Surface d'API DÉCLARÉE par les annotations : verbe HTTP, gabarit de route
     /// et noms de paramètres depuis Retrofit (@GET, @POST, @Path, @Query…),
     /// noms sérialisés depuis Gson (@SerializedName). Lit
@@ -907,7 +952,8 @@ struct Cli {
 
     /// Affiche la légende des étiquettes et règles de dérivation, puis sort.
     /// Se combine avec --manifest, --cert, --dating, --enrich, --decompile,
-    /// --bundle, --native, --native-strings, --dart-snapshot ou --capabilities.
+    /// --bundle, --native, --native-strings, --dart-snapshot, --capabilities ou
+    /// --callgraph.
     #[arg(long)]
     legend: bool,
 
@@ -1167,6 +1213,18 @@ fn main() -> Result<()> {
     }
     if !cli.capabilities_exclude.is_empty() && cli.capabilities.is_none() {
         bail!("--capabilities-exclude n'a d'effet qu'avec --capabilities");
+    }
+    let callgraph_tuning = cli.callgraph_depth.is_some()
+        || cli.callgraph_direction.is_some()
+        || cli.callgraph_max_nodes.is_some();
+    if callgraph_tuning && cli.callgraph.is_none() {
+        bail!(
+            "--callgraph-depth, --callgraph-direction et --callgraph-max-nodes n'ont d'effet \
+             qu'avec --callgraph"
+        );
+    }
+    if cli.callgraph_max_nodes == Some(0) {
+        bail!("--callgraph-max-nodes doit valoir au moins 1");
     }
     check_archive(&cli)?;
 
@@ -1673,6 +1731,67 @@ est racine — ne pas comparer à une mesure `manifest`)",
             for (i, p) in reach.paths.iter().take(10).enumerate() {
                 println!("  [{i}] {}", p.join("  ->  "));
             }
+        }
+        return Ok(());
+    }
+
+    // Sortie rapide : tranche du graphe d'appel autour d'une méthode. Mêmes
+    // racines que --orphan-audit ; ne charge pas le catalogue MITRE.
+    if let Some(method) = &cli.callgraph {
+        if cli.legend {
+            println!("{}", callgraph::legend());
+            return Ok(());
+        }
+        if cli.bulk.is_some() {
+            bail!(
+                "--callgraph est un mode single : il interroge UNE méthode d'UN échantillon. \
+                 Retirer --bulk et passer l'APK ou le DEX en argument"
+            );
+        }
+        if cli.format == Format::Csv {
+            bail!("--format csv n'existe pas pour --callgraph : passer --format json ou both");
+        }
+        let Some(method) = method else {
+            bail!(
+                "--callgraph requiert une méthode, `Lcom/x/Y;->nom(desc)ret` ou \
+                 `Lcom/x/Y;->nom` (ou --callgraph --legend)"
+            );
+        };
+        check_json_dest(cli.format, cli.json_out.as_deref())?;
+        let Some(input) = resolved.as_ref() else {
+            bail!("--callgraph requiert un APK ou un DEX brut en argument (mode single)");
+        };
+        let query = callgraph::MethodQuery::parse(method)?;
+        let params = callgraph::SliceParams {
+            depth: cli.callgraph_depth.unwrap_or(2),
+            direction: cli
+                .callgraph_direction
+                .unwrap_or(CallgraphDirection::Both)
+                .to_slice(),
+            max_nodes: cli.callgraph_max_nodes.unwrap_or(500),
+        };
+
+        let parsed = parser::parse_any(input.source(), input.splits())?;
+        let roots = bulk::build_orphan_roots(input.source(), &parsed)?;
+        let sha256 = match input.xapk() {
+            Some(x) => x.sha256.clone(),
+            None => input.source().sha256()?,
+        };
+        let info = callgraph::InputInfo {
+            path: input.origin().display().to_string(),
+            sha256,
+            container: input.container(),
+        };
+        let report = callgraph::build(&parsed, &roots, method, &query, params, info);
+
+        if !report.target.found {
+            eprintln!("{}", callgraph::not_found_message(&report));
+        }
+        if cli.format.wants_json() {
+            emit_json(&report, cli.json_out.as_deref())?;
+        }
+        if cli.format.wants_text() {
+            print!("{}", callgraph::render_text(&report));
         }
         return Ok(());
     }
