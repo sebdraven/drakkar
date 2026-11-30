@@ -337,7 +337,9 @@ pub fn render_text(r: &CallgraphReport) -> String {
     out.push(String::from("\nCible"));
     match r.target.nodes.first() {
         Some(n) => out.push(format!("  nœud              {}", n.signature)),
-        None => out.push(String::from("  nœud              INTROUVABLE dans le graphe")),
+        None => out.push(String::from(
+            "  nœud              INTROUVABLE dans le graphe",
+        )),
     }
     let matches = match r.target.descriptor_matches {
         None => "sans objet",
@@ -351,10 +353,14 @@ pub fn render_text(r: &CallgraphReport) -> String {
         r.target.defined_descriptors.join(", ")
     };
     out.push(format!("  défini(s) au DEX  {defined}"));
-    out.push(String::from("  surcharges        fusionnées (nœud indexé sur classe->nom)"));
+    out.push(String::from(
+        "  surcharges        fusionnées (nœud indexé sur classe->nom)",
+    ));
 
     let (n_nodes, n_edges) = (r.counts.nodes, r.counts.edges);
-    out.push(format!("\nTranche             {n_nodes} nœuds, {n_edges} arêtes"));
+    out.push(format!(
+        "\nTranche             {n_nodes} nœuds, {n_edges} arêtes"
+    ));
     let levels = edge_levels(r);
     out.push(String::from("  distance  nœuds  arêtes"));
     for (d, n) in &r.counts.by_distance {
