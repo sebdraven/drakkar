@@ -3,6 +3,7 @@
 //! d'une fonction AArch64 sur tous les chemins à la fois, jusqu'à un point
 //! fixe. Rien n'est exécuté. Étiquettes définies dans [`super::legend`].
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::panic::AssertUnwindSafe;
@@ -50,6 +51,7 @@ const REASON_NO_PREDECESSOR: &str = "no_predecessor";
 const REASON_COMPUTED_ADDRESS: &str = "computed_address";
 const REASON_UNMODELED: &str = "unmodeled";
 const REASON_ALIAS_DEPTH: &str = "alias_depth";
+const REASON_STATE_DEPTH: &str = "state_depth";
 
 /// Emplacement d'une requête : registre, ou `len` octets à registre +
 /// `offset`, le registre lu juste avant l'instruction de la requête.
@@ -166,10 +168,13 @@ pub struct SliceReport {
 pub struct SliceQueryReport {
     pub at: String,
     pub location: String,
+    pub state: Vec<String>,
     pub complete: bool,
     pub steps: usize,
     pub sources_total: usize,
     pub sources_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources_state: Option<usize>,
     pub sources: Vec<SliceSource>,
 }
 
@@ -190,6 +195,8 @@ pub struct SliceSource {
     pub chain_truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub state_stores: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -265,7 +272,12 @@ struct Func {
     open: Vec<usize>,
     values: Vec<Values>,
     reloads: Reloads,
+    entry_writes: OnceCell<Vec<EntryWrite>>,
 }
+
+/// Write by an instruction other than a call, its address based on a register
+/// at the function entry: instruction, register, [from, to), to unknown = None.
+type EntryWrite = (usize, u8, i64, Option<i64>);
 
 /// Registres écrits par un bl, par cible.
 type Writes = HashMap<u64, Vec<u8>>;
@@ -331,11 +343,40 @@ impl Func {
             open,
             values,
             reloads,
+            entry_writes: OnceCell::new(),
         })
     }
 
     fn address(&self, index: usize) -> u64 {
         self.graph.insns[index].0
+    }
+
+    fn entry_writes(&self) -> &[EntryWrite] {
+        self.entry_writes.get_or_init(|| {
+            let mut found = Vec::new();
+            for (i, effect) in self.effects.iter().enumerate() {
+                let called = matches!(
+                    self.graph.insns[i].1.as_ref().map(|(_, insn)| insn.flow),
+                    Some(Flow::Call(..) | Flow::CallVia(_))
+                );
+                let Some(effect) = effect.as_ref().filter(|_| !called) else {
+                    continue;
+                };
+                let values = &self.values[i];
+                for (base, off, _) in &effect.stores {
+                    if let Some((Origin::Entry(reg), at)) = canonical(*base, *off, values) {
+                        found.push((i, reg, at, Some(at.wrapping_add(1))));
+                    }
+                }
+                for &(base, from, to) in &effect.lost {
+                    if let Some((Origin::Entry(reg), k)) = canonical(base, 0, values) {
+                        let to = to.map(|to| k.wrapping_add(to));
+                        found.push((i, reg, k.wrapping_add(from), to));
+                    }
+                }
+            }
+            found
+        })
     }
 
     /// Valeurs que peut avoir `value` quand sa base est une relecture de
@@ -755,6 +796,44 @@ fn canonical(base: EffectBase, off: i64, values: &Values) -> Option<(Origin, i64
     }
 }
 
+/// Write a state hop restarts from: instance, its function, instruction, base
+/// register there, zone offset from that base, covered bytes of the zone.
+struct StateWrite {
+    inst: usize,
+    func: Rc<Func>,
+    index: usize,
+    base: u8,
+    zone: i64,
+    bytes: BTreeSet<u8>,
+}
+
+/// Bytes of `off..off + len` that each instruction of `writes` covers through
+/// base register `reg`.
+fn covered(writes: &[EntryWrite], reg: u8, off: i64, len: u8) -> BTreeMap<usize, BTreeSet<u8>> {
+    let mut found: BTreeMap<usize, BTreeSet<u8>> = BTreeMap::new();
+    for &(index, _, from, to) in writes.iter().filter(|w| w.1 == reg) {
+        for i in 0..len {
+            let at = off.wrapping_add(i64::from(i));
+            if from <= at && to.is_none_or(|to| at < to) {
+                found.entry(index).or_default().insert(i);
+            }
+        }
+    }
+    found
+}
+
+/// Contiguous runs [from, to) of `bytes`.
+fn runs(bytes: &BTreeSet<u8>) -> Vec<(u8, u8)> {
+    let mut found: Vec<(u8, u8)> = Vec::new();
+    for &byte in bytes {
+        match found.last_mut() {
+            Some((_, to)) if *to == byte => *to += 1,
+            _ => found.push((byte, byte + 1)),
+        }
+    }
+    found
+}
+
 /// Ce que devient un octet recherché en remontant une instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Target {
@@ -933,6 +1012,7 @@ struct Key {
     call_target: Option<String>,
     reason: Option<&'static str>,
     aliases: Vec<u64>,
+    state_stores: Vec<u64>,
 }
 
 impl Key {
@@ -946,6 +1026,7 @@ impl Key {
             call_target: None,
             reason: None,
             aliases: Vec::new(),
+            state_stores: Vec::new(),
         }
     }
 }
@@ -958,6 +1039,10 @@ struct Node {
     parent: Option<usize>,
     aliases: Vec<u64>,
     aliased: bool,
+    /// State hop: the write it restarts from.
+    store: Option<u64>,
+    /// A state hop here or nearer to the query.
+    stated: bool,
 }
 
 /// Fonction remontée : l'analysée, ou une appelée traversée depuis l'appel
@@ -968,7 +1053,7 @@ struct Instance {
     caller: Option<(usize, usize)>,
     level: u8,
     nest: usize,
-    seen: HashMap<usize, HashSet<(Fact, bool)>>,
+    seen: HashMap<usize, HashSet<(Fact, bool, bool)>>,
 }
 
 /// Recherche d'une requête. Un point est l'indice d'une instruction (juste
@@ -1001,20 +1086,22 @@ impl Search<'_, '_> {
     }
 
     fn push(&mut self, inst: usize, point: usize, fact: Fact, node: usize) {
-        let aliased = self.nodes[node].aliased;
+        let (aliased, stated) = (self.nodes[node].aliased, self.nodes[node].stated);
         let seen = self.instances[inst].seen.entry(point).or_default();
-        if seen.insert((fact, aliased)) {
+        if seen.insert((fact, aliased, stated)) {
             self.work.push_back((inst, point, fact, node));
         }
     }
 
     fn node(&mut self, insn: u64, parent: usize) -> usize {
-        let aliased = self.nodes[parent].aliased;
+        let (aliased, stated) = (self.nodes[parent].aliased, self.nodes[parent].stated);
         self.nodes.push(Node {
             insn: Some(insn),
             parent: Some(parent),
             aliases: Vec::new(),
             aliased,
+            store: None,
+            stated,
         });
         self.nodes.len() - 1
     }
@@ -1038,18 +1125,37 @@ impl Search<'_, '_> {
             self.unknown(fact, at, REASON_ALIAS_DEPTH, parent);
             return None;
         }
+        let stated = self.nodes[parent].stated;
         self.nodes.push(Node {
             insn: Some(reload),
             parent: Some(parent),
             aliases,
             aliased: true,
+            store: None,
+            stated,
         });
         Some(self.nodes.len() - 1)
     }
 
     fn source(&mut self, mut key: Key, node: usize) {
         key.aliases = self.assumed(node);
+        key.state_stores = self.taken(node).0;
         self.sources.entry(key).or_insert(node);
+    }
+
+    /// State writes taken from `node` to the query, sorted and deduplicated,
+    /// and the number of state hops.
+    fn taken(&self, node: usize) -> (Vec<u64>, usize) {
+        let mut found = Vec::new();
+        let mut at = Some(node).filter(|&n| self.nodes[n].stated);
+        while let Some(index) = at {
+            found.extend(self.nodes[index].store);
+            at = self.nodes[index].parent;
+        }
+        let hops = found.len();
+        found.sort_unstable();
+        found.dedup();
+        (found, hops)
     }
 
     /// Relectures supposées de `node` vers la requête, triées.
@@ -1120,7 +1226,8 @@ impl Search<'_, '_> {
                 location: Some(render(fact.loc)),
                 ..Key::new(kind, start, fact.bytes())
             };
-            return self.source(key, node);
+            self.source(key, node);
+            return self.state_hop(inst, fact, node);
         };
         let values = self.instances[caller].func.values[call];
         let mapped = match fact.loc {
@@ -1143,6 +1250,100 @@ impl Search<'_, '_> {
         match mapped {
             Some(loc) => self.push(caller, call, Fact { loc, ..fact }, node),
             None => self.unknown(fact, start, REASON_COMPUTED_ADDRESS, node),
+        }
+    }
+
+    /// `--native-slice-state`: a zone based on a declared entry register is
+    /// also searched, covered bytes only, from each write that covers part of
+    /// it, in the function or in a fragment it calls, whatever the path.
+    fn state_hop(&mut self, inst: usize, fact: Fact, node: usize) {
+        let Loc::Mem { origin, off, len } = fact.loc else {
+            return;
+        };
+        let Origin::Entry(reg) = origin else {
+            return;
+        };
+        if !self.options.state.contains(&reg) {
+            return;
+        }
+        let func = Rc::clone(&self.instances[inst].func);
+        let mut found = Vec::new();
+        for (index, bytes) in covered(func.entry_writes(), reg, off, len) {
+            let func = Rc::clone(&func);
+            found.push(StateWrite {
+                inst,
+                func,
+                index,
+                base: reg,
+                zone: off,
+                bytes,
+            });
+        }
+        for (p, (_, decoded)) in func.graph.insns.iter().enumerate() {
+            let to = match decoded.as_ref().map(|(_, insn)| insn.flow) {
+                Some(Flow::Call(to, _)) => to,
+                Some(Flow::Jump(to, _) | Flow::Branch(to, _)) if func.exits.contains(&p) => to,
+                _ => continue,
+            };
+            let imported = copy_import(self.ctx, to).is_some()
+                || plt_import(self.ctx, to, false).is_some();
+            let nested = self.instances[inst].nest >= MAX_NESTED;
+            if imported || nested || fragment_at(self.ctx, self.fdes, to).is_none() {
+                continue;
+            }
+            let level = self.instances[inst].level;
+            let Some(child) = self.child(inst, p, to, level) else {
+                continue;
+            };
+            let fragment = Rc::clone(&self.instances[child].func);
+            for base in 0..=SP {
+                let (origin, k) = func.values[p][usize::from(base)];
+                if origin != Origin::Entry(reg) {
+                    continue;
+                }
+                let zone = off.wrapping_sub(k);
+                for (index, bytes) in covered(fragment.entry_writes(), base, zone, len) {
+                    let func = Rc::clone(&fragment);
+                    found.push(StateWrite {
+                        inst: child,
+                        func,
+                        index,
+                        base,
+                        zone,
+                        bytes,
+                    });
+                }
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        if self.taken(node).1 >= MAX_STATE_HOPS {
+            return self.unknown(fact, func.bound.start, REASON_STATE_DEPTH, node);
+        }
+        let aliased = self.nodes[node].aliased;
+        for write in found {
+            self.nodes.push(Node {
+                insn: None,
+                parent: Some(node),
+                aliases: Vec::new(),
+                aliased,
+                store: Some(write.func.address(write.index)),
+                stated: true,
+            });
+            let hop = self.nodes.len() - 1;
+            for (from, to) in runs(&write.bytes) {
+                let loc = Loc::Mem {
+                    origin: Origin::Entry(write.base),
+                    off: write.zone.wrapping_add(i64::from(from)),
+                    len: to - from,
+                };
+                let fact = Fact {
+                    loc,
+                    q: fact.q + from,
+                };
+                self.data(write.inst, &write.func, write.index, fact, hop);
+            }
         }
     }
 
@@ -1674,6 +1875,8 @@ fn answer(
             parent: None,
             aliases: Vec::new(),
             aliased: false,
+            store: None,
+            stated: false,
         }],
         work: VecDeque::new(),
         sources: HashMap::new(),
@@ -1685,6 +1888,8 @@ fn answer(
     let mut found: Vec<(Key, usize)> = std::mem::take(&mut search.sources).into_iter().collect();
     found.sort();
     let sources_total = found.len();
+    let stated = found.iter().filter(|(k, _)| !k.state_stores.is_empty());
+    let sources_state = (!options.state.is_empty()).then(|| stated.count());
     let mut sources = Vec::new();
     for (key, node) in found.into_iter().take(options.max_sources) {
         let (chain, chain_truncated) = search.chain(node);
@@ -1699,16 +1904,19 @@ fn answer(
             chain: chain.into_iter().map(|at| step(ctx, at)).collect(),
             chain_truncated,
             aliases: key.aliases.into_iter().map(hex).collect(),
+            state_stores: key.state_stores.into_iter().map(hex).collect(),
         });
     }
     let sources_truncated = sources.len() < sources_total;
     SliceQueryReport {
         at: hex(query.at),
         location: query.location.to_string(),
+        state: options.state.iter().map(|&reg| reg_name(reg)).collect(),
         complete: !search.budget_hit && !sources_truncated,
         steps: search.steps,
         sources_total,
         sources_truncated,
+        sources_state,
         sources,
     }
 }
