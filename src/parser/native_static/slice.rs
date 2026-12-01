@@ -16,8 +16,8 @@ use super::decode::{decode, Arch, Flow, Via};
 use super::disasm::{context, plt_import, Ctx};
 use super::native_strings::fde_ranges;
 use super::symex::{
-    copy_import, effect, parse_peek_place, reg_name, Bound, ByteFrom, Effect, EffectBase,
-    FlowGraph, DEFAULT_SYMEX_FRAGMENT_MAX, PRESERVED,
+    copy_import, effect, parse_peek_place, reg_name, seeded_table, Bound, ByteFrom, Effect,
+    EffectBase, FlowGraph, DEFAULT_SYMEX_FRAGMENT_MAX, PRESERVED,
 };
 use super::{hex, parse_elf, parse_symex_address, ElfReport};
 
@@ -351,6 +351,26 @@ impl Func {
             let made = decoded.as_ref();
             effects.push(made.map(|(inst, insn)| effect(ctx, inst, &insn.mnemonic, *at)));
         }
+        let mut values = forward(ctx, fdes, writes, &graph, &effects, &succs);
+        loop {
+            let resolved: Vec<(usize, Vec<usize>)> = open
+                .iter()
+                .filter_map(|&i| {
+                    let targets = seeded_targets(ctx, &bound, &graph, &values, i)?;
+                    let known = targets.into_iter().filter(|&to| inside(to));
+                    let known: Vec<usize> = known.map(|to| graph.index(to)).collect();
+                    (!known.is_empty()).then_some((i, known))
+                })
+                .collect();
+            if resolved.is_empty() {
+                break;
+            }
+            for (i, known) in resolved {
+                open.retain(|&p| p != i);
+                succs[i].extend(known);
+            }
+            values = forward(ctx, fdes, writes, &graph, &effects, &succs);
+        }
         let mut preds = vec![Vec::new(); count];
         for (i, list) in succs.iter().enumerate() {
             for &j in list {
@@ -359,7 +379,6 @@ impl Func {
                 }
             }
         }
-        let values = forward(ctx, fdes, writes, &graph, &effects, &succs);
         let reloads = reloads(ctx, &graph, &effects, &values, &succs);
         Some(Func {
             bound,
@@ -422,6 +441,40 @@ impl Func {
     }
 }
 
+/// Targets of the open `br` at index `i`, its block read from its first
+/// instruction with each register whose base value there is an address of a
+/// LOAD segment standing for that address.
+fn seeded_targets(
+    ctx: &Ctx,
+    bound: &Bound,
+    graph: &FlowGraph,
+    values: &[Values],
+    i: usize,
+) -> Option<Vec<u64>> {
+    let at = graph.insns[i].0;
+    let block = graph.blocks.partition_point(|&(from, _)| from <= at);
+    let first = graph.index(graph.blocks.get(block.checked_sub(1)?)?.0);
+    let known: Vec<(u8, u64)> = (0..SP)
+        .filter_map(|r| match values[first][usize::from(r)] {
+            (Origin::Absolute, k) if in_image(ctx, k) => Some((r, k as u64)),
+            _ => None,
+        })
+        .collect();
+    if known.is_empty() {
+        return None;
+    }
+    seeded_table(ctx, bound, &graph.insns[first..=i], &known)
+}
+
+fn in_image(ctx: &Ctx, at: i64) -> bool {
+    let mut loads = ctx
+        .image
+        .segments
+        .iter()
+        .filter(|s| s.p_type == elf::PT_LOAD);
+    loads.any(|s| s.in_memory(at as u64))
+}
+
 /// Pour chaque relecture de 8 octets d'un emplacement de pile, la valeur
 /// d'avant chaque rangement de 8 octets d'un registre au même emplacement qui
 /// l'atteint ([`reaching`]), avec les relectures supposées. Un candidat
@@ -435,14 +488,6 @@ fn reloads(
     succs: &[Vec<usize>],
 ) -> Reloads {
     let direct = reaching(graph, effects, values, succs);
-    let in_image = |at: i64| {
-        let mut loads = ctx
-            .image
-            .segments
-            .iter()
-            .filter(|s| s.p_type == elf::PT_LOAD);
-        loads.any(|s| s.in_memory(at as u64))
-    };
     let mut table = Reloads::new();
     for (&(at, reg), found) in &direct {
         let mut frontier: BTreeSet<(Value, Vec<u64>)> =
@@ -472,7 +517,7 @@ fn reloads(
         done.extend(frontier);
         let kept: Vec<_> = done
             .into_iter()
-            .filter(|&((origin, k), _)| origin != Origin::Absolute || in_image(k))
+            .filter(|&((origin, k), _)| origin != Origin::Absolute || in_image(ctx, k))
             .collect();
         if !kept.is_empty() {
             table.insert((at, reg), kept);
