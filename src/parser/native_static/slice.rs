@@ -2504,6 +2504,196 @@ mod tests {
         assert_eq!(sources[3].reason, Some(REASON_ALIAS_DEPTH));
     }
 
+    /// movz x2, #5 ; adr x9, 0x1800 ; <x10> ; cbz x3, 0x101c ;
+    /// ldrb w11, [x9, x0] ; add x10, x10, x11, lsl #2 ; br x10 ; ret ;
+    /// mov x0, x2 ; ret ; movz x0, #7 ; ret. Table at 0x1800: 0, 2, 0xff.
+    /// Query on x0 at 0x1024, reached only through the table.
+    fn switch(x10: u32) -> SliceReport {
+        let code = [
+            0xd28000a2, 0x10003fe9, x10, 0xb4000083, 0x3860692b, 0x8b0b094a, 0xd61f0140, RET,
+            0xaa0203e0, RET, 0xd28000e0, RET,
+        ];
+        let mut data = program(&code, &[]);
+        data[0x1800..0x1803].copy_from_slice(&[0, 2, 0xff]);
+        let ctx = loaded(&data, &[(CODE, 48, "f")]);
+        sliced(&ctx, &["0x1024:x0"], |_| {})
+    }
+
+    #[test]
+    fn a_jump_table_based_outside_the_br_block_is_followed() {
+        // adr x10, 0x1020
+        let report = switch(0x100000ca);
+        assert_eq!(rows(&report), [row(KIND_CONST, "0x5", "0x1000", [0, 8])]);
+        assert_eq!(chain(&report.queries[0].sources[0]), ["0x1020"]);
+        assert!(report.queries[0].complete);
+    }
+
+    #[test]
+    fn an_unresolved_jump_table_still_gives_an_indirect_branch_source() {
+        // mov x10, x4
+        let report = switch(0xaa0403ea);
+        assert_eq!(rows(&report), [row(KIND_UNKNOWN, "x2", "0x1020", [0, 8])]);
+        let source = &report.queries[0].sources[0];
+        assert_eq!(source.reason, Some(REASON_INDIRECT_BRANCH));
+    }
+
+    /// mov x19, x1
+    const MOV_BASE: u32 = 0xaa0103f3;
+    /// str x8, [x19, #0x88]
+    const STR_STATE: u32 = 0xf9004668;
+
+    /// mov x19, <base> ; cbz x2, 0x1010 ; <store> ; ret ;
+    /// ldr x9, [x19, #0x88] ; ret. Query on x9 at 0x1014.
+    fn task_state(base: u32, store: u32, state: &[u8]) -> SliceReport {
+        let code = [base, 0xb4000062, store, RET, 0xf9404669, RET];
+        let data = program(&code, &[]);
+        let ctx = loaded(&data, &[(CODE, 24, "f")]);
+        sliced(&ctx, &["0x1014:x9"], |o| o.state = state.to_vec())
+    }
+
+    fn state_stores(source: &SliceSource) -> Vec<&str> {
+        source.state_stores.iter().map(String::as_str).collect()
+    }
+
+    fn all_state_stores(report: &SliceReport) -> Vec<Vec<&str>> {
+        report.queries[0].sources.iter().map(state_stores).collect()
+    }
+
+    #[test]
+    fn a_state_write_on_another_path_is_a_source_only_with_the_option() {
+        let report = task_state(MOV_BASE, STR_STATE, &[]);
+        assert_eq!(
+            rows(&report),
+            [row(KIND_INIT_MEM, "x1+0x88:8", "0x1000", [0, 8])]
+        );
+        let query = &report.queries[0];
+        assert!(query.state.is_empty());
+        assert_eq!(query.sources_state, None);
+        let json = serde_json::to_value(query).unwrap();
+        assert_eq!(json["state"], serde_json::json!([]));
+        assert!(json.get("sources_state").is_none());
+        assert!(json["sources"][0].get("state_stores").is_none());
+
+        let report = task_state(MOV_BASE, STR_STATE, &[1]);
+        let expected = [
+            row(KIND_ARG, "x8", "0x1000", [0, 8]),
+            row(KIND_INIT_MEM, "x1+0x88:8", "0x1000", [0, 8]),
+        ];
+        assert_eq!(rows(&report), expected);
+        assert_eq!(all_state_stores(&report), [vec!["0x1008"], vec![]]);
+        let query = &report.queries[0];
+        assert_eq!(chain(&query.sources[0]), ["0x1008", "0x1010"]);
+        assert_eq!(query.state, ["x1"]);
+        assert_eq!(query.sources_state, Some(1));
+        let json = serde_json::to_value(query).unwrap();
+        assert_eq!(json["state"], serde_json::json!(["x1"]));
+        assert_eq!(json["sources_state"], 1);
+        let sources = &json["sources"];
+        assert_eq!(sources[0]["state_stores"], serde_json::json!(["0x1008"]));
+        assert!(sources[1].get("state_stores").is_none());
+    }
+
+    #[test]
+    fn a_state_address_kept_on_the_stack_reaches_the_state_write() {
+        // sub sp, sp, #0x160 ; mov x19, x1 ; add x9, x19, #0x88 ;
+        // str x9, [sp, #0x158] ; cbz x0, 0x1020 ; str x8, [x19, #0x88] ;
+        // add sp, sp, #0x160 ; ret ; ldr x8, [sp, #0x158] ; ldr x8, [x8] ;
+        // add sp, sp, #0x160 ; ret
+        let code = [
+            0xd10583ff, MOV_BASE, 0x91022269, 0xf900afe9, 0xb4000080, STR_STATE, 0x910583ff, RET,
+            0xf940afe8, 0xf9400108, 0x910583ff, RET,
+        ];
+        let data = program(&code, &[]);
+        let ctx = loaded(&data, &[(CODE, 48, "f")]);
+        let report = sliced(&ctx, &["0x1028:x8"], |o| o.state = vec![1]);
+        let sources = &report.queries[0].sources;
+        let stored = sources.iter().find(|s| s.kind == KIND_ARG).unwrap();
+        assert_eq!(stored.location.as_deref(), Some("x8"));
+        assert_eq!(state_stores(stored), ["0x1014"]);
+        assert_eq!(aliases(stored), ["0x1020"]);
+        let state = Some("x1+0x88:8");
+        let initial = sources.iter().find(|s| s.location.as_deref() == state);
+        let initial = initial.unwrap();
+        assert_eq!(initial.kind, KIND_INIT_MEM);
+        assert!(initial.state_stores.is_empty());
+
+        let without = sliced(&ctx, &["0x1028:x8"], |_| {});
+        let sources = &without.queries[0].sources;
+        assert!(sources.iter().any(|s| s.location.as_deref() == state));
+        assert!(sources.iter().all(|s| s.kind != KIND_ARG));
+    }
+
+    #[test]
+    fn a_partial_state_write_gives_only_the_covered_bytes() {
+        // str w8, [x19, #0x88]
+        let report = task_state(MOV_BASE, 0xb9008a68, &[1]);
+        let expected = [
+            row(KIND_ARG, "x8[0:4]", "0x1000", [0, 4]),
+            row(KIND_INIT_MEM, "x1+0x88:8", "0x1000", [0, 8]),
+        ];
+        assert_eq!(rows(&report), expected);
+        assert_eq!(all_state_stores(&report), [vec!["0x1008"], vec![]]);
+    }
+
+    #[test]
+    fn a_third_state_hop_gives_a_state_depth_source() {
+        // mov x19, x1 ; cbz x0, 0x1030 ; cbz x2, 0x101c ; cbz x3, 0x1028 ;
+        // ldr x10, [x19, #0x90] ; str x10, [x19, #0x88] ; ret ;
+        // ldr x11, [x19, #0x98] ; str x11, [x19, #0x90] ; ret ;
+        // str x12, [x19, #0x98] ; ret ; ldr x9, [x19, #0x88] ; ret
+        let code = [
+            MOV_BASE, 0xb4000160, 0xb40000a2, 0xb40000e3, 0xf9404a6a, 0xf900466a, RET, 0xf9404e6b,
+            0xf9004a6b, RET, 0xf9004e6c, RET, 0xf9404669, RET,
+        ];
+        let data = program(&code, &[]);
+        let ctx = loaded(&data, &[(CODE, 56, "f")]);
+        let report = sliced(&ctx, &["0x1034:x9"], |o| o.state = vec![1]);
+        let expected = [
+            row(KIND_INIT_MEM, "x1+0x88:8", "0x1000", [0, 8]),
+            row(KIND_INIT_MEM, "x1+0x90:8", "0x1000", [0, 8]),
+            row(KIND_INIT_MEM, "x1+0x98:8", "0x1000", [0, 8]),
+            row(KIND_UNKNOWN, "x1+0x98:8", "0x1000", [0, 8]),
+        ];
+        assert_eq!(rows(&report), expected);
+        let expected = [
+            vec![],
+            vec!["0x1014"],
+            vec!["0x1014", "0x1020"],
+            vec!["0x1014", "0x1020"],
+        ];
+        assert_eq!(all_state_stores(&report), expected);
+        let sources = &report.queries[0].sources;
+        assert_eq!(sources[3].reason, Some(REASON_STATE_DEPTH));
+        assert_eq!(report.queries[0].sources_state, Some(3));
+    }
+
+    #[test]
+    fn a_write_based_on_an_undeclared_register_is_not_followed() {
+        // mov x19, x0
+        let report = task_state(0xaa0003f3, STR_STATE, &[1]);
+        assert_eq!(
+            rows(&report),
+            [row(KIND_INIT_MEM, "x0+0x88:8", "0x1000", [0, 8])]
+        );
+        assert_eq!(report.queries[0].sources_state, Some(0));
+        let report = task_state(0xaa0003f3, STR_STATE, &[0]);
+        assert_eq!(all_state_stores(&report), [vec!["0x1008"], vec![]]);
+    }
+
+    #[test]
+    fn state_registers_are_parsed_or_refused() {
+        let items: Vec<String> = ["x1", "x0", "x1"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(parse_slice_state(&items).unwrap(), [1, 0]);
+        for bad in ["x8", "sp", "w1", "x"] {
+            let why = parse_slice_state(&[bad.to_string()]).unwrap_err();
+            assert!(why.contains(&format!("{bad:?}")), "{why}");
+        }
+        assert!(parse_slice_state(&[]).is_err());
+        let five: Vec<String> = (0..5).map(|r| format!("x{r}")).collect();
+        let why = parse_slice_state(&five).unwrap_err();
+        assert!(why.contains("5 registers"), "{why}");
+    }
+
     #[test]
     fn queries_are_parsed_or_refused_with_the_item() {
         let items = [
