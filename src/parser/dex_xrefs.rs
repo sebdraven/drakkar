@@ -414,10 +414,10 @@ fn method_match(
 
 type Matched<'s> = (&'s Site, &'static str, Option<String>, Option<String>);
 
-fn refs(
+fn refs<'s>(
     kind: &'static str,
     target: &str,
-    matched: impl Iterator<Item = Matched<'_>>,
+    matched: impl Iterator<Item = Matched<'s>>,
     dexes: &[DexOrigin],
     max: usize,
 ) -> TargetRefs {
