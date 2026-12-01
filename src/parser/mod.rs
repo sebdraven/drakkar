@@ -24,6 +24,7 @@ pub mod decompile;
 pub mod dex;
 pub mod dex_facade;
 pub mod dex_strings;
+pub mod dex_xrefs;
 pub mod diff_dex;
 pub mod diff_explain;
 pub mod diff_matrix;
