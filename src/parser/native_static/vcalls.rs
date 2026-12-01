@@ -204,7 +204,10 @@ fn is_mov(w: u32) -> bool {
 }
 
 fn ends_block(flow: Flow) -> bool {
-    matches!(flow, Flow::Jump(..) | Flow::JumpVia(_) | Flow::Return | Flow::Stop)
+    matches!(
+        flow,
+        Flow::Jump(..) | Flow::JumpVia(_) | Flow::Return | Flow::Stop
+    )
 }
 
 /// Straight-line fragment: its instructions before the first ret. Branching:
