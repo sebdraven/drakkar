@@ -17,12 +17,12 @@ pub const DEFAULT_FIND_MAX: usize = 2000;
 pub const MAX_FIND_OFFSETS: usize = 16;
 
 const ACCESS_LOAD: &str = "load";
-const ACCESS_STORE: &str = "store";
+pub(super) const ACCESS_STORE: &str = "store";
 const ACCESS_ADDR: &str = "addr";
 /// Dans l'ordre des colonnes loads, stores, addrs.
 const ACCESSES: [&str; 3] = [ACCESS_LOAD, ACCESS_STORE, ACCESS_ADDR];
 const SIZES: [u64; 5] = [1, 2, 4, 8, 16];
-const SP: u8 = 31;
+pub(super) const SP: u8 = 31;
 
 /// Registre de base admis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -203,12 +203,12 @@ impl From<FnBound> for FindBound {
 /// formée. `size` : largeur d'un emplacement, 0 pour addr. `pair` : second
 /// emplacement à `offset + size`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Form {
-    access: &'static str,
-    size: u64,
-    base: u8,
-    offset: i64,
-    pair: bool,
+pub(super) struct Form {
+    pub(super) access: &'static str,
+    pub(super) size: u64,
+    pub(super) base: u8,
+    pub(super) offset: i64,
+    pub(super) pair: bool,
 }
 
 /// Emplacement retenu de l'instruction `insn`.
@@ -277,7 +277,7 @@ fn accesses(pc: u64, w: u32, options: &FindOptions) -> Vec<Hit> {
     wanted.into_iter().map(hit).collect()
 }
 
-fn form(w: u32) -> Option<Form> {
+pub(super) fn form(w: u32) -> Option<Form> {
     single(w).or_else(|| pair(w)).or_else(|| address(w))
 }
 
@@ -386,7 +386,7 @@ fn imm7(w: u32) -> i64 {
     i64::from(((w >> 15) as i32) << 25 >> 25)
 }
 
-fn register(base: u8) -> String {
+pub(super) fn register(base: u8) -> String {
     if base == SP {
         "sp".to_string()
     } else {
@@ -394,7 +394,7 @@ fn register(base: u8) -> String {
     }
 }
 
-fn signed_hex(value: i64) -> String {
+pub(super) fn signed_hex(value: i64) -> String {
     if value < 0 {
         format!("-{}", hex(value.unsigned_abs()))
     } else {
