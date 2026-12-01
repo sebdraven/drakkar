@@ -419,6 +419,28 @@ destination; a call reached only through such a register is followed or
 gives its `call` (`indirect_call`) source, and the zone also keeps going up
 in the caller; a zone whose base is written by a reload is also sought, just
 before the reload, from each value it may hold.
+Jump tables are followed: a `br` the per-block reading leaves unresolved is
+read again from the start of its block with every register whose base value
+there is an address of a LOAD segment, by the same table reader as
+`--native-symex`; its targets become ordinary successors. A `br` still
+unresolved keeps the `indirect_branch` source.
+`--native-slice-state=<reg>[,…]` (1 to 4 registers among x0–x7) declares that
+the memory a register points to at function entry persists from one call to
+the next, as the state of an async task whose `poll` stores a value and
+returns, the next call reading it back. When the walk reaches the entry of
+the analysed function with a zone based on a declared register, the
+`init_mem` source stays (the value may have been set before the first call)
+and the zone is also sought from just after each write that covers part of
+it, whatever the path: a write of the function, or of an outlined fragment it
+calls, whose address is that entry register plus a constant. Only the covered
+bytes are followed; at most 2 such hops per path, a third one gives an
+`unknown` source with reason `state_depth`. A source reached through a hop
+carries `state_stores`, the addresses of the writes taken: it holds only if an
+earlier call ran them. Each query renders `state` (the declared registers,
+empty without the option) and, with the option, `sources_state`, the number of
+sources carrying `state_stores`. A value put in the state by the function
+that creates the task, before the first poll, still comes out as `init_mem`;
+a `memcpy` into the state is not a hop target.
 `--native-slice-max-steps` bounds the fixed point per query (default 200000),
 `--native-slice-max-sources` caps the sources rendered per query (default
 200, `sources_total` stays exact). Example: `--native
@@ -430,13 +452,14 @@ carries `elf`, `fn_start`, `fn_end`, `bound` and `queries[]`: `at`,
 (`arg`, `init_mem`, `const`, `global`, `call`, `indirect_call`, `unknown`),
 `location` or `value`, `insn_addr`, `call_target`, `reason` (for `unknown`:
 `indirect_branch`, `no_predecessor`, `computed_address`, `unmodeled`,
-`alias_depth`),
+`alias_depth`, `state_depth`),
 `bytes` (the part of the requested location covered) and `chain[]` (a witness
 chain of defining instructions from the source to the query, at most 64,
 `chain_truncated`) and `aliases` (the reloads whose equality with a spill
 was assumed on the source's path, sorted hexadecimal addresses, absent when
 none; such a source reads "if the reloaded register does hold what was
-spilled", and the reload appears in `chain[]` where the alias is crossed).
+spilled", and the reload appears in `chain[]` where the alias is crossed)
+and `state_stores` (see `--native-slice-state` above, absent when none).
 Limits: every path of the flow graph is covered,
 impossible ones included, so sources may be too many, never too few within
 the model and the budget, and `complete` says whether the budget cut; memory

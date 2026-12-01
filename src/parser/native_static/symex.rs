@@ -3113,7 +3113,26 @@ fn br_targets(ctx: &Ctx, bound: &Bound, block: &[(u64, Decoded)]) -> Option<Vec<
 
 /// Cible du br qui termine `block`, état pris au début du bloc.
 fn br_target(ctx: &Ctx, block: &[(u64, Decoded)]) -> Option<Expr> {
+    br_target_from(ctx, block, State::initial())
+}
+
+/// Targets of the `br` that ends `block`, read by [`jump_table`], each
+/// register of `known` holding global(address) at the start of the block.
+/// Shared with `--native-slice`.
+pub(super) fn seeded_table(
+    ctx: &Ctx,
+    bound: &Bound,
+    block: &[(u64, Decoded)],
+    known: &[(u8, u64)],
+) -> Option<Vec<u64>> {
     let mut state = State::initial();
+    for &(reg, at) in known {
+        state.x[usize::from(reg)] = Val::plain(Expr::global(at));
+    }
+    jump_table(ctx, bound, &br_target_from(ctx, block, state)?)
+}
+
+fn br_target_from(ctx: &Ctx, block: &[(u64, Decoded)], mut state: State) -> Option<Expr> {
     for &(addr, ref decoded) in block {
         let (inst, insn) = decoded.as_ref()?;
         let at = At { addr, step: 0 };
