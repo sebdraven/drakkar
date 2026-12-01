@@ -684,6 +684,33 @@ struct Cli {
     #[arg(long, value_name = "N")]
     callgraph_max_nodes: Option<usize>,
 
+    /// Bytecode sites of every DEX (APK or raw DEX, recognised by content) that
+    /// reference a method, virtual and interface dispatch included, or a
+    /// string: --dex-xrefs-method, --dex-xrefs-string. Single mode; text by
+    /// default, --format json available. --dex-xrefs --legend defines every
+    /// field.
+    #[arg(long)]
+    dex_xrefs: bool,
+
+    /// (--dex-xrefs) `Lcls;->name` or `Lcls;->name(params)return`. Repeatable.
+    #[arg(long, value_name = "METHOD")]
+    dex_xrefs_method: Vec<String>,
+
+    /// (--dex-xrefs) Substring of a const-string, case-insensitive. Repeatable.
+    #[arg(long, value_name = "SUBSTRING", allow_hyphen_values = true)]
+    dex_xrefs_string: Vec<String>,
+
+    /// (--dex-xrefs) Also keep the invoke-* whose method names a superclass, a
+    /// subclass or an implemented interface of the target class, same name and
+    /// descriptor.
+    #[arg(long)]
+    dex_xrefs_hierarchy: bool,
+
+    /// (--dex-xrefs) References rendered at most per target; refs_total stays
+    /// exact. Default 2000.
+    #[arg(long, value_name = "N")]
+    dex_xrefs_max: Option<usize>,
+
     /// Surface d'API DÉCLARÉE par les annotations : verbe HTTP, gabarit de route
     /// et noms de paramètres depuis Retrofit (@GET, @POST, @Path, @Query…),
     /// noms sérialisés depuis Gson (@SerializedName). Lit
@@ -952,8 +979,8 @@ struct Cli {
 
     /// Affiche la légende des étiquettes et règles de dérivation, puis sort.
     /// Se combine avec --manifest, --cert, --dating, --enrich, --decompile,
-    /// --bundle, --native, --native-strings, --dart-snapshot, --capabilities ou
-    /// --callgraph.
+    /// --bundle, --native, --native-strings, --dart-snapshot, --capabilities,
+    /// --callgraph ou --dex-xrefs.
     #[arg(long)]
     legend: bool,
 
@@ -1225,6 +1252,16 @@ fn main() -> Result<()> {
     }
     if cli.callgraph_max_nodes == Some(0) {
         bail!("--callgraph-max-nodes doit valoir au moins 1");
+    }
+    let dex_xrefs_tuning = !cli.dex_xrefs_method.is_empty()
+        || !cli.dex_xrefs_string.is_empty()
+        || cli.dex_xrefs_hierarchy
+        || cli.dex_xrefs_max.is_some();
+    if dex_xrefs_tuning && !cli.dex_xrefs {
+        bail!(
+            "--dex-xrefs-method, --dex-xrefs-string, --dex-xrefs-hierarchy and \
+             --dex-xrefs-max only take effect with --dex-xrefs"
+        );
     }
     check_archive(&cli)?;
 
@@ -1793,6 +1830,62 @@ est racine — ne pas comparer à une mesure `manifest`)",
         if cli.format.wants_text() {
             print!("{}", callgraph::render_text(&report));
         }
+        return Ok(());
+    }
+
+    // Fast exit: sites referencing a method or a string, every DEX read. No
+    // MITRE catalogue, no rule engine.
+    if cli.dex_xrefs {
+        use parser::dex_xrefs;
+        if cli.legend {
+            println!("{}", dex_xrefs::legend());
+            return Ok(());
+        }
+        if cli.bulk.is_some() {
+            bail!("--dex-xrefs is a single mode: drop --bulk, pass the APK or DEX as argument");
+        }
+        if cli.format == Format::Csv {
+            bail!("--format csv does not exist for --dex-xrefs: pass --format json or both");
+        }
+        check_json_dest(cli.format, cli.json_out.as_deref())?;
+        let mut options = dex_xrefs::DexXrefsOptions::default();
+        for text in &cli.dex_xrefs_method {
+            match dex_xrefs::parse_method_target(text) {
+                Ok(target) => options.methods.push(target),
+                Err(why) => bail!("--dex-xrefs-method: {why}"),
+            }
+        }
+        match dex_xrefs::parse_string_targets(&cli.dex_xrefs_string) {
+            Ok(strings) => options.strings = strings,
+            Err(why) => bail!("--dex-xrefs-string: {why}"),
+        }
+        if options.methods.is_empty() && options.strings.is_empty() {
+            bail!(
+                "--dex-xrefs requires at least one target: --dex-xrefs-method \
+                 <Lcls;->name[(params)return]> or --dex-xrefs-string <substring> \
+                 (or --dex-xrefs --legend)"
+            );
+        }
+        options.hierarchy = cli.dex_xrefs_hierarchy;
+        if let Some(max) = cli.dex_xrefs_max {
+            options.max = max;
+        }
+        let Some(input) = src else {
+            bail!("--dex-xrefs requires an APK or a raw DEX as argument (single mode)");
+        };
+        let report = dex_xrefs::run(input, &options)?;
+        if cli.format.wants_text() {
+            print!("{}", dex_xrefs::render(&report));
+        }
+        if cli.format.wants_json() {
+            emit_json(&report, cli.json_out.as_deref())?;
+        }
+        let total: usize = report.targets.iter().map(|t| t.refs_total).sum();
+        eprintln!(
+            "[OK]    {total} reference(s) over {} target(s), {} DEX read",
+            report.targets.len(),
+            report.dexes.len()
+        );
         return Ok(());
     }
 
