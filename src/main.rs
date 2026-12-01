@@ -428,6 +428,37 @@ struct Cli {
     #[arg(long, value_name = "N")]
     native_fields_max: Option<usize>,
 
+    /// (--native) Indirect calls (blr, br) of an AArch64 ELF whose target was
+    /// loaded from a method-table slot, without execution: `<elf|*>`, with
+    /// --native-vcalls-slot (--native --legend, section VCALLS).
+    #[arg(long, value_name = "ELF")]
+    native_vcalls: Option<String>,
+
+    /// (--native-vcalls) Mandatory. Hexadecimal offsets, 0x prefix optional,
+    /// - sign allowed (1 to 16); a negative one is written with `=`.
+    #[arg(
+        long,
+        value_name = "OFFSETS",
+        value_delimiter = ',',
+        allow_hyphen_values = true
+    )]
+    native_vcalls_slot: Vec<String>,
+
+    /// (--native-vcalls) Keep only the functions that hold one of these
+    /// hexadecimal addresses (1 to 64).
+    #[arg(long, value_name = "ADDRESSES", value_delimiter = ',')]
+    native_vcalls_in: Vec<String>,
+
+    /// (--native-vcalls) Matches rendered at most per ELF; totals stay exact.
+    /// Default 2000.
+    #[arg(long, value_name = "N")]
+    native_vcalls_max: Option<usize>,
+
+    /// (--native-vcalls) Matches loaded in a fragment called by more than N
+    /// functions are shared. Default 8.
+    #[arg(long, value_name = "N")]
+    native_vcalls_fragment_fanout: Option<usize>,
+
     /// (--native-disasm) Racine de désassemblage en plus des points d'entrée
     /// JNI : nom d'un symbole défini, ou adresse `0x…` (ARM 32 bits : bit 0 =
     /// Thumb ; `t:` ou `a:` force le mode). Répétable. Introuvable : WARN.
@@ -683,6 +714,33 @@ struct Cli {
     /// tranche est marquée tronquée. Défaut : 500.
     #[arg(long, value_name = "N")]
     callgraph_max_nodes: Option<usize>,
+
+    /// Bytecode sites of every DEX (APK or raw DEX, recognised by content) that
+    /// reference a method, virtual and interface dispatch included, or a
+    /// string: --dex-xrefs-method, --dex-xrefs-string. Single mode; text by
+    /// default, --format json available. --dex-xrefs --legend defines every
+    /// field.
+    #[arg(long)]
+    dex_xrefs: bool,
+
+    /// (--dex-xrefs) `Lcls;->name` or `Lcls;->name(params)return`. Repeatable.
+    #[arg(long, value_name = "METHOD")]
+    dex_xrefs_method: Vec<String>,
+
+    /// (--dex-xrefs) Substring of a const-string, case-insensitive. Repeatable.
+    #[arg(long, value_name = "SUBSTRING", allow_hyphen_values = true)]
+    dex_xrefs_string: Vec<String>,
+
+    /// (--dex-xrefs) Also keep the invoke-* whose method names a superclass, a
+    /// subclass or an implemented interface of the target class, same name and
+    /// descriptor.
+    #[arg(long)]
+    dex_xrefs_hierarchy: bool,
+
+    /// (--dex-xrefs) References rendered at most per target; refs_total stays
+    /// exact. Default 2000.
+    #[arg(long, value_name = "N")]
+    dex_xrefs_max: Option<usize>,
 
     /// Surface d'API DÉCLARÉE par les annotations : verbe HTTP, gabarit de route
     /// et noms de paramètres depuis Retrofit (@GET, @POST, @Path, @Query…),
@@ -952,8 +1010,8 @@ struct Cli {
 
     /// Affiche la légende des étiquettes et règles de dérivation, puis sort.
     /// Se combine avec --manifest, --cert, --dating, --enrich, --decompile,
-    /// --bundle, --native, --native-strings, --dart-snapshot, --capabilities ou
-    /// --callgraph.
+    /// --bundle, --native, --native-strings, --dart-snapshot, --capabilities,
+    /// --callgraph ou --dex-xrefs.
     #[arg(long)]
     legend: bool,
 
@@ -1191,6 +1249,22 @@ fn main() -> Result<()> {
              --native-fields"
         );
     }
+    if cli.native_vcalls.is_some() && !cli.native {
+        bail!(
+            "--native-vcalls requires --native: drakkar <APK|ELF> --native \
+             --native-vcalls <elf|*> --native-vcalls-slot=<offset>[,<offset>...]"
+        );
+    }
+    let vcalls_tuning = !cli.native_vcalls_slot.is_empty()
+        || !cli.native_vcalls_in.is_empty()
+        || cli.native_vcalls_max.is_some()
+        || cli.native_vcalls_fragment_fanout.is_some();
+    if vcalls_tuning && cli.native_vcalls.is_none() {
+        bail!(
+            "--native-vcalls-slot, --native-vcalls-in, --native-vcalls-max and \
+             --native-vcalls-fragment-fanout only take effect with --native-vcalls"
+        );
+    }
     let native_strings_tuning =
         cli.min_length.is_some() || cli.elf.is_some() || cli.xrefs || cli.crates;
     if native_strings_tuning && cli.native_strings.is_none() {
@@ -1225,6 +1299,16 @@ fn main() -> Result<()> {
     }
     if cli.callgraph_max_nodes == Some(0) {
         bail!("--callgraph-max-nodes doit valoir au moins 1");
+    }
+    let dex_xrefs_tuning = !cli.dex_xrefs_method.is_empty()
+        || !cli.dex_xrefs_string.is_empty()
+        || cli.dex_xrefs_hierarchy
+        || cli.dex_xrefs_max.is_some();
+    if dex_xrefs_tuning && !cli.dex_xrefs {
+        bail!(
+            "--dex-xrefs-method, --dex-xrefs-string, --dex-xrefs-hierarchy and \
+             --dex-xrefs-max only take effect with --dex-xrefs"
+        );
     }
     check_archive(&cli)?;
 
@@ -1318,6 +1402,7 @@ fn main() -> Result<()> {
         let (slice_spec, slice) = slice_options(&cli)?;
         let async_graph = async_graph_options(&cli)?;
         let fields = fields_options(&cli)?;
+        let vcalls = vcalls_options(&cli)?;
         let mut options = parser::native_static::DisasmOptions::default();
         if let Some(depth) = cli.disasm_depth {
             options.depth = depth;
@@ -1361,6 +1446,7 @@ fn main() -> Result<()> {
         parser::native_static::add_slice(&mut report, input, splits, slice_spec.as_ref(), &slice);
         parser::native_static::add_async_graph(&mut report, input, splits, async_graph.as_ref());
         parser::native_static::add_fields(&mut report, input, splits, fields.as_ref());
+        parser::native_static::add_vcalls(&mut report, input, splits, vcalls.as_ref());
         if cli.format.wants_text() {
             print_native(&report, cli.disasm_full);
         }
@@ -1793,6 +1879,62 @@ est racine — ne pas comparer à une mesure `manifest`)",
         if cli.format.wants_text() {
             print!("{}", callgraph::render_text(&report));
         }
+        return Ok(());
+    }
+
+    // Fast exit: sites referencing a method or a string, every DEX read. No
+    // MITRE catalogue, no rule engine.
+    if cli.dex_xrefs {
+        use parser::dex_xrefs;
+        if cli.legend {
+            println!("{}", dex_xrefs::legend());
+            return Ok(());
+        }
+        if cli.bulk.is_some() {
+            bail!("--dex-xrefs is a single mode: drop --bulk, pass the APK or DEX as argument");
+        }
+        if cli.format == Format::Csv {
+            bail!("--format csv does not exist for --dex-xrefs: pass --format json or both");
+        }
+        check_json_dest(cli.format, cli.json_out.as_deref())?;
+        let mut options = dex_xrefs::DexXrefsOptions::default();
+        for text in &cli.dex_xrefs_method {
+            match dex_xrefs::parse_method_target(text) {
+                Ok(target) => options.methods.push(target),
+                Err(why) => bail!("--dex-xrefs-method: {why}"),
+            }
+        }
+        match dex_xrefs::parse_string_targets(&cli.dex_xrefs_string) {
+            Ok(strings) => options.strings = strings,
+            Err(why) => bail!("--dex-xrefs-string: {why}"),
+        }
+        if options.methods.is_empty() && options.strings.is_empty() {
+            bail!(
+                "--dex-xrefs requires at least one target: --dex-xrefs-method \
+                 <Lcls;->name[(params)return]> or --dex-xrefs-string <substring> \
+                 (or --dex-xrefs --legend)"
+            );
+        }
+        options.hierarchy = cli.dex_xrefs_hierarchy;
+        if let Some(max) = cli.dex_xrefs_max {
+            options.max = max;
+        }
+        let Some(input) = src else {
+            bail!("--dex-xrefs requires an APK or a raw DEX as argument (single mode)");
+        };
+        let report = dex_xrefs::run(input, &options)?;
+        if cli.format.wants_text() {
+            print!("{}", dex_xrefs::render(&report));
+        }
+        if cli.format.wants_json() {
+            emit_json(&report, cli.json_out.as_deref())?;
+        }
+        let total: usize = report.targets.iter().map(|t| t.refs_total).sum();
+        eprintln!(
+            "[OK]    {total} reference(s) over {} target(s), {} DEX read",
+            report.targets.len(),
+            report.dexes.len()
+        );
         return Ok(());
     }
 
@@ -2886,6 +3028,10 @@ fn print_native(r: &drakkar::parser::native_static::NativeReport, full: bool) {
         print_fields(f);
     }
 
+    for v in &r.vcalls {
+        print_vcalls(v);
+    }
+
     if !r.errors.is_empty() {
         println!("\nNon lu ({}) :", r.errors.len());
         for err in &r.errors {
@@ -3327,6 +3473,35 @@ fn find_options(cli: &Cli) -> Result<Option<parser::native_static::FindOptions>>
     Ok(Some(options))
 }
 
+fn vcalls_options(cli: &Cli) -> Result<Option<parser::native_static::VcallsOptions>> {
+    use parser::native_static::{
+        parse_find_offsets, parse_vtables_addresses, parse_vtables_elf, VcallsOptions,
+    };
+    let Some(spec) = &cli.native_vcalls else {
+        return Ok(None);
+    };
+    let mut options = VcallsOptions::default();
+    match parse_vtables_elf(spec) {
+        Ok(elf) => options.elf = elf,
+        Err(why) => bail!("--native-vcalls {spec:?}: {why}"),
+    }
+    match parse_find_offsets(&cli.native_vcalls_slot) {
+        Ok(slots) => options.slots = slots,
+        Err(why) => bail!("--native-vcalls-slot (mandatory): {why}"),
+    }
+    match parse_vtables_addresses(&cli.native_vcalls_in) {
+        Ok(functions) => options.functions = functions,
+        Err(why) => bail!("--native-vcalls-in: {why}"),
+    }
+    if let Some(max) = cli.native_vcalls_max {
+        options.max = max;
+    }
+    if let Some(fanout) = cli.native_vcalls_fragment_fanout {
+        options.fragment_fanout = fanout;
+    }
+    Ok(Some(options))
+}
+
 /// `--native-slice` : la fonction et ses réglages, `None` sans --native-slice.
 fn slice_options(
     cli: &Cli,
@@ -3620,6 +3795,51 @@ fn print_find(f: &drakkar::parser::native_static::FindReport) {
             "    {insn}  {access:<5} {size:>2}  {base} {offset}  {}  {place}",
             text.trim_end()
         );
+    }
+}
+
+/// One line per ELF of `--native-vcalls`, one per function with its counts,
+/// then one per match.
+fn print_vcalls(v: &drakkar::parser::native_static::VcallsReport) {
+    let (total, functions) = (v.matches_total, v.functions_total);
+    let suffix = if v.truncated { " (truncated)" } else { "" };
+    println!(
+        "\nVcalls {}  matches {total}  functions {functions}{suffix}:",
+        v.elf
+    );
+    for function in &v.functions {
+        let end = function.fn_end.as_deref().unwrap_or("?");
+        let (start, bound) = (&function.fn_start, function.bound);
+        let mut line = format!("  {start}-{end} ({bound})");
+        for c in &function.counts {
+            line.push_str(&format!("  {}:{}", c.slot, c.calls));
+        }
+        println!("{line}");
+    }
+    for m in &v.matches {
+        let (call, mnemonic, reg) = (&m.call_addr, &m.mnemonic, &m.target_reg);
+        let (slot, load) = (&m.slot, &m.load_addr);
+        let mut line = format!("    {call}  {mnemonic} {reg}  slot {slot}  load {load}");
+        if let Some(via) = &m.via_fragment {
+            line.push_str(&format!("  via {via}"));
+        }
+        if let Some(jump) = &m.jump_addr {
+            line.push_str(&format!("  jump {jump}"));
+        }
+        if let Some(callers) = m.fragment_callers {
+            line.push_str(&format!("  shared ({callers} callers)"));
+        }
+        if let Some(t) = &m.table_src {
+            line.push_str(&format!("  table {} {}+{}", t.insn_addr, t.base, t.off));
+        }
+        if let Some(s) = &m.self_src {
+            line.push_str(&format!("  self {} {}+{}", s.insn_addr, s.base, s.off));
+        }
+        let place = match (&m.fn_start, &m.fn_end) {
+            (Some(start), end) => format!("{start}-{}", end.as_deref().unwrap_or("?")),
+            (None, _) => "no function".to_string(),
+        };
+        println!("{line}  {place}");
     }
 }
 

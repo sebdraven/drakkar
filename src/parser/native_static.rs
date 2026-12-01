@@ -48,6 +48,7 @@ mod labels;
 pub mod native_strings;
 mod slice;
 mod symex;
+mod vcalls;
 mod vtables;
 mod words;
 mod xrefs;
@@ -85,6 +86,10 @@ pub use self::symex::{
     SymexWatch, DEFAULT_SYMEX_CALLEE_FORKS, DEFAULT_SYMEX_DEPTH, DEFAULT_SYMEX_FRAGMENT_MAX,
     DEFAULT_SYMEX_MAX_INSNS, DEFAULT_SYMEX_MAX_PATHS, DEFAULT_SYMEX_REFINE, MAX_SYMEX_DEPTH,
     MAX_SYMEX_PEEK,
+};
+pub use self::vcalls::{
+    VcallsCount, VcallsFunction, VcallsMatch, VcallsOptions, VcallsReport, VcallsSource,
+    DEFAULT_VCALLS_FRAGMENT_FANOUT, DEFAULT_VCALLS_MAX,
 };
 pub use self::vtables::{
     parse_vtables_addresses, parse_vtables_elf, parse_vtables_number, parse_vtables_slot, Vtable,
@@ -201,6 +206,8 @@ pub struct NativeReport {
     pub async_graph: Vec<AsyncGraphReport>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<FieldsReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub vcalls: Vec<VcallsReport>,
     pub errors: Vec<String>,
 }
 
@@ -636,6 +643,7 @@ fn finish(
         slices: Vec::new(),
         async_graph: Vec::new(),
         fields: Vec::new(),
+        vcalls: Vec::new(),
         errors,
     }
 }
@@ -1152,6 +1160,54 @@ pub fn add_fields(
                 None => "aucun ELF AArch64",
             };
             report.errors.push(format!("fields {label} : {why}"));
+        }
+    });
+}
+
+/// `--native-vcalls`: indirect calls through a method-table slot in each
+/// selected ELF, bytes read again as for [`add_listings`]. `*` selects the
+/// AArch64 ELFs; none is an error.
+pub fn add_vcalls(
+    report: &mut NativeReport,
+    input: impl Into<Source>,
+    splits: &[super::xapk::Split],
+    options: Option<&VcallsOptions>,
+) {
+    let Some(options) = options else {
+        return;
+    };
+    let reread = Reread::open(&report.elfs, input.into(), splits);
+    let named = options.elf.as_deref();
+    let label = named.unwrap_or("*");
+    self::disasm::silence_panics(|| {
+        let mut matched = false;
+        for elf in &report.elfs {
+            let wanted = match named {
+                Some(path) => path == elf.path,
+                None => elf.machine == "aarch64",
+            };
+            if !wanted {
+                continue;
+            }
+            matched = true;
+            let outcome = match reread.bytes(elf) {
+                Ok(bytes) => self::vcalls::run(&bytes, elf, options),
+                Err(why) => Err(why),
+            };
+            match outcome {
+                Ok(found) => report.vcalls.push(found),
+                Err(why) => {
+                    let message = format!("vcalls {label} ({}) : {why}", elf.path);
+                    report.errors.push(message);
+                }
+            }
+        }
+        if !matched {
+            let why = match named {
+                Some(_) => "no ELF at this path",
+                None => "no AArch64 ELF",
+            };
+            report.errors.push(format!("vcalls {label} : {why}"));
         }
     });
 }
@@ -2598,6 +2654,7 @@ seulement avec --native-find (section FIND), remontée de l'origine d'une valeur
 seulement avec --native-slice (section SLICE), graphe d'appels et de fabrication
 de tables de méthodes seulement avec --native-async-graph (section ASYNC_GRAPH),
 noms de champs des désérialiseurs seulement avec --native-fields (section FIELDS).
+Indirect calls through a method-table slot only with --native-vcalls (section VCALLS).
 Mode ELF brut : une entrée dont les 4 premiers octets valent 7F 45 4C 46 est
 analysée seule, quelle que soit son extension ; --native-dex <APK|DEX>, répétable,
 fournit les méthodes natives à lier, sans quoi binding est vide.
@@ -2626,11 +2683,12 @@ RAPPORT
   slices[]        --native-slice seulement, absent sinon (section SLICE).
   async_graph[]   --native-async-graph seulement, absent sinon (section ASYNC_GRAPH).
   fields[]        --native-fields seulement, absent sinon (section FIELDS).
+  vcalls[]        --native-vcalls only, absent otherwise (section VCALLS).
   errors          Une entrée de longueur nulle (empty : stored vide ou flux deflate vide)
                   est lue, vide, et n'y figure jamais.
                   Ce qui n'a pas pu être lu : entrée d'archive illisible (on ignore alors
                   si c'était un ELF), DEX illisible, classes sautées, panique du parseur
-                  DEX, listing, symex, xrefs, words, vtables, labels, find, slice, async_graph ou fields impossible. Une méthode native manquante peut faire
+                  DEX, listing, symex, xrefs, words, vtables, labels, find, slice, async_graph, fields ou vcalls impossible. Une méthode native manquante peut faire
                   apparaître à tort son export en native_unclaimed. Une source illisible
                   est ignorée, les autres sont liées ; si aucune n'a pu être lue,
                   binding est vide et native_methods_declared vaut 0.
@@ -3408,6 +3466,47 @@ FIELDS (fields[]) — --native-fields <elf|*>
   adresses          Chaînes hexadécimales préfixées 0x.
   limites           Un identifiant référencé n'est pas forcément un champ : nom de colonne, clé de configuration, variante d'énumération ont la même forme. Une fonction qui lit ses noms par une table de données et non par des adresses formées dans le code échappe au mode. Le mode ne dit pas où un champ est rangé ni son type. Les limites des références de chaînes (LABELS) et du rattachement par fragment s'appliquent.
   Sortie texte : une ligne par ELF (functions_total, functions_matched, tronqué), une ligne par fonction (bornes, bound, fields_count, struct_names, appelants), puis une ligne par champ : name, vaddr, boundary, sites, « via » et le fragment s'il y a lieu.
+
+VCALLS (vcalls[]) — --native-vcalls <elf|*> --native-vcalls-slot=<offset>[,<offset>...]
+  Indirect calls (blr, br) of an AArch64 ELF whose target register holds a value loaded from one of the requested offsets: the calls of the method at +offset of a method table, such as a Rust vtable (VTABLES). --native-find gives the loads and --native-vtables the tables; this mode pairs a load with the blr or br that uses it. Nothing is executed; independent of --native-disasm. Example: --native --native-vcalls='lib/arm64-v8a/libapp.so' --native-vcalls-slot=0x18,0x20.
+  sites             Every 4-byte aligned word of the executable sections, walked as in FIND, whose bits are those of br, blr, ret or their authenticated forms (braa, blraa…), or of bl, then decoded; only br and blr through a register x0..x30, and bl whose destination is a tail fragment, are kept.
+  block             Instructions run in address order from a block start to the site. Block start: a bounded function start (rule of LABELS), a junction, or the instruction after b, br, ret, brk, hlt, udf, after a word the decoder refuses, or after a word outside the executable LOAD segments. A conditional branch does not end a block: its fallthrough keeps the state.
+  junction          Destination of a b, b.cond, bc.cond, cbz, cbnz, tbz or tbnz anywhere in the code, collected in the same pass as the sites. At a junction every register and every stack slot is reset to unknown, even when all predecessors carry the same value: deliberately conservative.
+  state             For each register x0..x30: unknown, or loaded = the 8-byte load that wrote it (address, base register, offset), the fragment it was made in, and the load that had written its base register when known. Plus a table of stack slots: offset from sp to loaded value.
+  rules             Applied in address order, with the decoder of LISTING. ldr, ldur, pre- or post-indexed forms, ldp and their variants that write an 8-byte general register from [xM, #off]: the register becomes loaded {xM, off, address}, its table being the value of xM before the instruction when xM was loaded; ldp gives off and off+8. With base sp: the register takes the stack slot at that offset, unknown if there is none. mov xA, xB (64-bit orr with xzr, unshifted): copy. str or stp of 8-byte general registers to [sp, #k]: slot k takes the stored value. Any other store with base sp clears the slots it overlaps; any write to sp clears the table. Any other instruction that writes a general register (narrower load, other address form, arithmetic, svc for x0) makes it unknown.
+  fragment          Bounded function that starts exactly at the destination of a bl, of known end, of at most 64 bytes, every word decoded, with no bl, blr, br, svc, brk, hlt, udf nor branch outside its bounds, and at least one ret: the externalised piece of the binaries this mode targets (« ldr x10, [x9, #0x10] ; ldr x9, [x9, #off] ; ret »). Straight line (no branch at all): its instructions up to the first ret are applied to the caller's state with the same rules, their loads tagged with via_fragment, then x30 becomes unknown. With internal branches: each register one of its instructions writes, and x30, becomes unknown, and the stack table is cleared.
+  tail fragment     Checked before fragment. Bounded function that starts exactly at the destination of a bl, of known end, of at most 64 bytes, whose instructions from its start up to its first br through a register x0..x30 (or an authenticated form) are all decoded and fall through to the next one, with no svc: no b, b.cond, cbz, cbnz, tbz, tbnz, bl, blr, ret, brk, hlt nor udf before that br. What follows the br within its bounds is not read; no ret is required. This is the dominant form in the binaries this mode targets (caller « ldr x9, [x8, #0x18] ; bl F », F « add x8, sp, #0xd0 ; mov x1, x21 ; br x9 »). On a bl to it: its instructions before the br are applied to the caller's state with the same rules, their loads tagged with the fragment; if the br register is then loaded with an offset among --native-vcalls-slot, the bl is a match; then, in every case, x0..x18 and x30 become unknown and the stack table is cleared, as for a call. The br of the fragment stays a site, examined from the fragment start; a match there whose load is the load of a match found at a bl to the fragment is not counted again.
+  call              bl to anything but a fragment or a tail fragment, and every blr: x0..x18 and x30 become unknown (AAPCS64) and the stack table is cleared; x19..x29 keep their value.
+  match             blr xN or br xN whose register is loaded, just before the instruction, with an offset among --native-vcalls-slot; or bl to a tail fragment whose br register is so loaded once the fragment's instructions before the br are applied.
+  elf               elfs[].path; one entry per selected ELF. With *, every AArch64 ELF, the others ignored; no AArch64 ELF is an error. Named explicitly: a non-AArch64 ELF is an error.
+  matches_total     Matches that pass every filter, before --native-vcalls-max.
+  functions_total   Bounded functions that hold at least one match.
+  truncated         True if matches holds fewer than matches_total (--native-vcalls-max).
+  functions[]       Sorted by fn_start ascending, never cut by --native-vcalls-max. fn_start, fn_end, bound as LABELS.
+  counts[]          One element per requested offset with at least one match in the function, in the order of --native-vcalls-slot: slot; calls = number of matches at that offset.
+  matches[]         Unshared matches sorted by call_addr ascending, then shared ones in the same order; cut at --native-vcalls-max (default 2000), hence on unshared ones first.
+  fn_start, fn_end  Bounded function that holds call_addr, as LABELS, hence the caller's for a match at a bl to a tail fragment; both null outside any bounded function.
+  call_addr         Address of the blr or br; of the bl in the caller for a match through a tail fragment.
+  jump_addr         Matches through a tail fragment only: address of the fragment's br.
+  mnemonic          Mnemonic of the indirect branch, as the decoder of LISTING writes it (blr, br, blraa…): the fragment's br for a match through a tail fragment.
+  target_reg        Register that branch goes through: x0 to x30.
+  slot              Offset of the load that wrote target_reg, hence one of the requested offsets: 0x hexadecimal, preceded by « - » when negative.
+  load_addr         Address of that load; inside the fragment when load_in_fragment is true.
+  via_fragment      For a match through a tail fragment, the start of that fragment, wherever the load was made; otherwise the start of the fragment in which the load was made, absent for a load made in the function itself.
+  load_in_fragment  Present with via_fragment: true when the load was made in that fragment; false when it was made before the bl, in the caller or in another fragment the caller reached.
+  shared            True when via_fragment is present and the fragment has more than --native-vcalls-fragment-fanout calling functions, false otherwise. A shared match is counted like the others and rendered after them.
+  fragment_callers  Shared matches only: number of distinct bounded functions holding a bl or b whose destination is exactly the fragment start (call and jump code_refs of XREFS, one more pass over the code), the fragment itself excepted.
+  table_src         Present when the base register of the slot load was itself loaded at that point: the load that produced the table pointer.
+  self_src          Present when x0 is loaded just before the indirect branch (for a match through a tail fragment, once the fragment's instructions are applied): the load that wrote it, usually the receiver passed to the method.
+  insn_addr, base, off Fields of table_src and self_src: address of the load, its base register (x0..x30), its offset written as slot.
+  --native-vcalls-slot Mandatory. Hexadecimal offsets, 0x prefix optional, - sign allowed, separated by commas, 1 to 16, duplicates removed, as --native-find-off. A negative one is written with « = »: --native-vcalls-slot=-0x8.
+  --native-vcalls-in Hexadecimal addresses, 0x prefix optional, separated by commas, 1 to 64, duplicates removed: keep only the bounded functions that hold one of them; a site outside any bounded function is then dropped.
+  --native-vcalls-max Cap on the matches rendered per ELF, default 2000; matches_total, functions_total and functions[] stay exact.
+  --native-vcalls-fragment-fanout Number of calling functions beyond which the matches loaded in a fragment are shared, default 8; same meaning as --native-labels-fragment-fanout.
+  filters           Combined with AND. A malformed element is quoted in the error.
+  addresses         Hexadecimal strings prefixed with 0x.
+  limits            Candidates, not proven targets: an offset alone does not name a table, the same offset serves every table and every structure, and a pointer reloaded at a requested offset through x29 or any other register is a match too. State is lost at junctions: a load made in one block and called in another escapes the mode, as does a value carried across a loop head or the join of an if. A load made in the caller and branched through by a tail fragment it reaches by bl is a match; a tail fragment reached by b, or whose br comes after a branch or a call, is not applied, and its br is then examined from the fragment start only. A target passed through memory other than the sp-based slots of the same block (heap, global, frame accessed through x29), or computed (add, indexed table), escapes the mode. Only a bl to a fragment is applied: a slot loaded into a scratch register before any other call and used after it is missed. Register effects are those of the shared decoder: an instruction it does not model as writing a register keeps the previous value. The walk limits of FIND apply to the sites. AArch64 only.
+  Text output: one line per ELF (matches_total, functions_total, truncated), one line per function (bounds, bound, then slot:calls for each offset), then one line per match: call_addr, mnemonic, target_reg, slot, load_addr, « via » and the fragment, « jump » and jump_addr, « shared » with fragment_callers, « table » and « self » as insn_addr base+off, then the function or « no function ».
 ";
 
 /// Légende autonome : chaque champ, statut, catégorie et anomalie de `--native`.
