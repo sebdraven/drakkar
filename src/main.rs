@@ -428,6 +428,37 @@ struct Cli {
     #[arg(long, value_name = "N")]
     native_fields_max: Option<usize>,
 
+    /// (--native) Indirect calls (blr, br) of an AArch64 ELF whose target was
+    /// loaded from a method-table slot, without execution: `<elf|*>`, with
+    /// --native-vcalls-slot (--native --legend, section VCALLS).
+    #[arg(long, value_name = "ELF")]
+    native_vcalls: Option<String>,
+
+    /// (--native-vcalls) Mandatory. Hexadecimal offsets, 0x prefix optional,
+    /// - sign allowed (1 to 16); a negative one is written with `=`.
+    #[arg(
+        long,
+        value_name = "OFFSETS",
+        value_delimiter = ',',
+        allow_hyphen_values = true
+    )]
+    native_vcalls_slot: Vec<String>,
+
+    /// (--native-vcalls) Keep only the functions that hold one of these
+    /// hexadecimal addresses (1 to 64).
+    #[arg(long, value_name = "ADDRESSES", value_delimiter = ',')]
+    native_vcalls_in: Vec<String>,
+
+    /// (--native-vcalls) Matches rendered at most per ELF; totals stay exact.
+    /// Default 2000.
+    #[arg(long, value_name = "N")]
+    native_vcalls_max: Option<usize>,
+
+    /// (--native-vcalls) Matches loaded in a fragment called by more than N
+    /// functions are shared. Default 8.
+    #[arg(long, value_name = "N")]
+    native_vcalls_fragment_fanout: Option<usize>,
+
     /// (--native-disasm) Racine de désassemblage en plus des points d'entrée
     /// JNI : nom d'un symbole défini, ou adresse `0x…` (ARM 32 bits : bit 0 =
     /// Thumb ; `t:` ou `a:` force le mode). Répétable. Introuvable : WARN.
@@ -1218,6 +1249,22 @@ fn main() -> Result<()> {
              --native-fields"
         );
     }
+    if cli.native_vcalls.is_some() && !cli.native {
+        bail!(
+            "--native-vcalls requires --native: drakkar <APK|ELF> --native \
+             --native-vcalls <elf|*> --native-vcalls-slot=<offset>[,<offset>...]"
+        );
+    }
+    let vcalls_tuning = !cli.native_vcalls_slot.is_empty()
+        || !cli.native_vcalls_in.is_empty()
+        || cli.native_vcalls_max.is_some()
+        || cli.native_vcalls_fragment_fanout.is_some();
+    if vcalls_tuning && cli.native_vcalls.is_none() {
+        bail!(
+            "--native-vcalls-slot, --native-vcalls-in, --native-vcalls-max and \
+             --native-vcalls-fragment-fanout only take effect with --native-vcalls"
+        );
+    }
     let native_strings_tuning =
         cli.min_length.is_some() || cli.elf.is_some() || cli.xrefs || cli.crates;
     if native_strings_tuning && cli.native_strings.is_none() {
@@ -1355,6 +1402,7 @@ fn main() -> Result<()> {
         let (slice_spec, slice) = slice_options(&cli)?;
         let async_graph = async_graph_options(&cli)?;
         let fields = fields_options(&cli)?;
+        let vcalls = vcalls_options(&cli)?;
         let mut options = parser::native_static::DisasmOptions::default();
         if let Some(depth) = cli.disasm_depth {
             options.depth = depth;
@@ -1398,6 +1446,7 @@ fn main() -> Result<()> {
         parser::native_static::add_slice(&mut report, input, splits, slice_spec.as_ref(), &slice);
         parser::native_static::add_async_graph(&mut report, input, splits, async_graph.as_ref());
         parser::native_static::add_fields(&mut report, input, splits, fields.as_ref());
+        parser::native_static::add_vcalls(&mut report, input, splits, vcalls.as_ref());
         if cli.format.wants_text() {
             print_native(&report, cli.disasm_full);
         }
@@ -2979,6 +3028,10 @@ fn print_native(r: &drakkar::parser::native_static::NativeReport, full: bool) {
         print_fields(f);
     }
 
+    for v in &r.vcalls {
+        print_vcalls(v);
+    }
+
     if !r.errors.is_empty() {
         println!("\nNon lu ({}) :", r.errors.len());
         for err in &r.errors {
@@ -3420,6 +3473,35 @@ fn find_options(cli: &Cli) -> Result<Option<parser::native_static::FindOptions>>
     Ok(Some(options))
 }
 
+fn vcalls_options(cli: &Cli) -> Result<Option<parser::native_static::VcallsOptions>> {
+    use parser::native_static::{
+        parse_find_offsets, parse_vtables_addresses, parse_vtables_elf, VcallsOptions,
+    };
+    let Some(spec) = &cli.native_vcalls else {
+        return Ok(None);
+    };
+    let mut options = VcallsOptions::default();
+    match parse_vtables_elf(spec) {
+        Ok(elf) => options.elf = elf,
+        Err(why) => bail!("--native-vcalls {spec:?}: {why}"),
+    }
+    match parse_find_offsets(&cli.native_vcalls_slot) {
+        Ok(slots) => options.slots = slots,
+        Err(why) => bail!("--native-vcalls-slot (mandatory): {why}"),
+    }
+    match parse_vtables_addresses(&cli.native_vcalls_in) {
+        Ok(functions) => options.functions = functions,
+        Err(why) => bail!("--native-vcalls-in: {why}"),
+    }
+    if let Some(max) = cli.native_vcalls_max {
+        options.max = max;
+    }
+    if let Some(fanout) = cli.native_vcalls_fragment_fanout {
+        options.fragment_fanout = fanout;
+    }
+    Ok(Some(options))
+}
+
 /// `--native-slice` : la fonction et ses réglages, `None` sans --native-slice.
 fn slice_options(
     cli: &Cli,
@@ -3713,6 +3795,51 @@ fn print_find(f: &drakkar::parser::native_static::FindReport) {
             "    {insn}  {access:<5} {size:>2}  {base} {offset}  {}  {place}",
             text.trim_end()
         );
+    }
+}
+
+/// One line per ELF of `--native-vcalls`, one per function with its counts,
+/// then one per match.
+fn print_vcalls(v: &drakkar::parser::native_static::VcallsReport) {
+    let (total, functions) = (v.matches_total, v.functions_total);
+    let suffix = if v.truncated { " (truncated)" } else { "" };
+    println!(
+        "\nVcalls {}  matches {total}  functions {functions}{suffix}:",
+        v.elf
+    );
+    for function in &v.functions {
+        let end = function.fn_end.as_deref().unwrap_or("?");
+        let (start, bound) = (&function.fn_start, function.bound);
+        let mut line = format!("  {start}-{end} ({bound})");
+        for c in &function.counts {
+            line.push_str(&format!("  {}:{}", c.slot, c.calls));
+        }
+        println!("{line}");
+    }
+    for m in &v.matches {
+        let (call, mnemonic, reg) = (&m.call_addr, &m.mnemonic, &m.target_reg);
+        let (slot, load) = (&m.slot, &m.load_addr);
+        let mut line = format!("    {call}  {mnemonic} {reg}  slot {slot}  load {load}");
+        if let Some(via) = &m.via_fragment {
+            line.push_str(&format!("  via {via}"));
+        }
+        if let Some(jump) = &m.jump_addr {
+            line.push_str(&format!("  jump {jump}"));
+        }
+        if let Some(callers) = m.fragment_callers {
+            line.push_str(&format!("  shared ({callers} callers)"));
+        }
+        if let Some(t) = &m.table_src {
+            line.push_str(&format!("  table {} {}+{}", t.insn_addr, t.base, t.off));
+        }
+        if let Some(s) = &m.self_src {
+            line.push_str(&format!("  self {} {}+{}", s.insn_addr, s.base, s.off));
+        }
+        let place = match (&m.fn_start, &m.fn_end) {
+            (Some(start), end) => format!("{start}-{}", end.as_deref().unwrap_or("?")),
+            (None, _) => "no function".to_string(),
+        };
+        println!("{line}  {place}");
     }
 }
 
