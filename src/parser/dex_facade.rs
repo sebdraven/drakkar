@@ -310,6 +310,19 @@ impl DexBin {
         })
     }
 
+    /// Exact descriptor `(params)return` of a `method_ids` entry, parameters in
+    /// full, unlike [`MethodItem::descriptor`].
+    pub fn method_descriptor(&self, idx: u32) -> Option<String> {
+        let m = self.dex.methods.get(idx).ok()?;
+        let proto = self.protos.get(m.proto_idx as usize)?.as_ref()?;
+        Some(format!("({}){}", proto.params.concat(), proto.return_type))
+    }
+
+    /// Interfaces a class declares directly (`interfaces_off`), in DEX order.
+    pub fn interfaces(&self, class: &DexClass<'_>) -> Result<Vec<String>> {
+        Ok(self.dex.get_interfaces(&class.class_def)?)
+    }
+
     /// Entrée de `field_ids`.
     pub fn field_item(&self, idx: u32) -> Option<FieldItem<'_>> {
         let f = self.dex.fields.get(idx).ok()?;
