@@ -362,6 +362,13 @@ struct Cli {
     #[arg(long, value_name = "N")]
     native_slice_max_sources: Option<usize>,
 
+    /// (--native-slice) Registers x0..x7 (1 to 4) whose pointed memory at the
+    /// function entry persists from one call to the next, such as the state
+    /// of an async task: a zone based on one of them is also searched from
+    /// each write of the function that covers it (--native --legend, SLICE).
+    #[arg(long, value_name = "REGISTERS", value_delimiter = ',')]
+    native_slice_state: Vec<String>,
+
     /// (--native) Graphe des fonctions d'un ELF AArch64, arêtes d'appel direct
     /// et de fabrication de tables de méthodes Rust, sans exécution : `<elf|*>`,
     /// avec au moins une requête (--native --legend, section ASYNC_GRAPH).
@@ -1204,12 +1211,13 @@ fn main() -> Result<()> {
         || cli.native_slice_depth.is_some()
         || !cli.native_slice_follow.is_empty()
         || cli.native_slice_max_steps.is_some()
-        || cli.native_slice_max_sources.is_some();
+        || cli.native_slice_max_sources.is_some()
+        || !cli.native_slice_state.is_empty();
     if slice_tuning && cli.native_slice.is_none() {
         bail!(
             "--native-slice-at, --native-slice-depth, --native-slice-follow, \
-             --native-slice-max-steps et --native-slice-max-sources n'ont d'effet qu'avec \
-             --native-slice"
+             --native-slice-max-steps, --native-slice-max-sources et --native-slice-state \
+             n'ont d'effet qu'avec --native-slice"
         );
     }
     if cli.native_async_graph.is_some() && !cli.native {
@@ -3510,7 +3518,8 @@ fn slice_options(
     parser::native_static::SliceOptions,
 )> {
     use parser::native_static::{
-        parse_slice_at, parse_symex_address, parse_symex_spec, SliceOptions, MAX_SLICE_DEPTH,
+        parse_slice_at, parse_slice_state, parse_symex_address, parse_symex_spec, SliceOptions,
+        MAX_SLICE_DEPTH,
     };
     let mut options = SliceOptions::default();
     let Some(spec) = &cli.native_slice else {
@@ -3545,6 +3554,12 @@ fn slice_options(
     }
     if let Some(max_sources) = cli.native_slice_max_sources {
         options.max_sources = max_sources;
+    }
+    if !cli.native_slice_state.is_empty() {
+        match parse_slice_state(&cli.native_slice_state) {
+            Ok(state) => options.state = state,
+            Err(why) => bail!("--native-slice-state : {why}"),
+        }
     }
     Ok((Some(parsed), options))
 }
@@ -3728,8 +3743,12 @@ fn print_slice(s: &drakkar::parser::native_static::SliceReport) {
             ""
         };
         let partial = if q.complete { "" } else { "  incomplet" };
+        let state = match q.sources_state {
+            Some(count) => format!("  state {}: {count} sources", q.state.join(",")),
+            None => String::new(),
+        };
         println!(
-            "  {} {}  sources {}{truncated}  pas {}{partial}",
+            "  {} {}  sources {}{truncated}  pas {}{partial}{state}",
             q.at, q.location, q.sources_total, q.steps
         );
         for source in &q.sources {
@@ -3750,6 +3769,9 @@ fn print_slice(s: &drakkar::parser::native_static::SliceReport) {
             line.push_str(&format!("  octets {from}..{to}"));
             if !source.aliases.is_empty() {
                 line.push_str(&format!("  alias {}", source.aliases.join(" ")));
+            }
+            if !source.state_stores.is_empty() {
+                line.push_str(&format!("  state {}", source.state_stores.join(" ")));
             }
             if !source.chain.is_empty() {
                 let steps: Vec<&str> = source.chain.iter().map(|c| c.insn_addr.as_str()).collect();

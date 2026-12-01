@@ -27,11 +27,13 @@ pub const DEFAULT_SLICE_MAX_STEPS: usize = 200_000;
 pub const DEFAULT_SLICE_MAX_SOURCES: usize = 200;
 pub const MAX_SLICE_QUERIES: usize = 16;
 pub const MAX_SLICE_LEN: u8 = 64;
+pub const MAX_SLICE_STATE: usize = 4;
 const MAX_CHAIN: usize = 64;
 const MAX_NESTED: usize = 12;
 const MAX_EXPRESSION: usize = 3;
 const MAX_ALIAS_CHAIN: usize = 4;
 const MAX_ALIAS_PATH: usize = 2;
+const MAX_STATE_HOPS: usize = 2;
 const ARGS: u8 = 9;
 const LR: u8 = 30;
 const SP: u8 = 31;
@@ -93,6 +95,8 @@ pub struct SliceOptions {
     pub follow: Vec<u64>,
     pub max_steps: usize,
     pub max_sources: usize,
+    /// Entry registers whose pointed memory persists from one call to the next.
+    pub state: Vec<u8>,
 }
 
 impl Default for SliceOptions {
@@ -103,8 +107,31 @@ impl Default for SliceOptions {
             follow: Vec::new(),
             max_steps: DEFAULT_SLICE_MAX_STEPS,
             max_sources: DEFAULT_SLICE_MAX_SOURCES,
+            state: Vec::new(),
         }
     }
+}
+
+/// `x0`..`x7`, 1 to MAX_SLICE_STATE registers; duplicates removed.
+pub fn parse_slice_state(items: &[String]) -> Result<Vec<u8>, String> {
+    let mut found = Vec::new();
+    for item in items {
+        let name = item.trim();
+        let reg = name.strip_prefix('x').and_then(|n| n.parse::<u8>().ok());
+        match reg {
+            Some(reg) if reg < ARGS - 1 => {
+                if !found.contains(&reg) {
+                    found.push(reg);
+                }
+            }
+            _ => return Err(format!("register {name:?}: x0..x7")),
+        }
+    }
+    if found.is_empty() || found.len() > MAX_SLICE_STATE {
+        let count = found.len();
+        return Err(format!("{count} registers: 1 to {MAX_SLICE_STATE}"));
+    }
+    Ok(found)
 }
 
 /// `<adresse>:<emplacement>`, de 1 à 16 ; doublons retirés.

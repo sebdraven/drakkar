@@ -76,9 +76,9 @@ pub use self::labels::{
     DEFAULT_LABELS_FRAGMENT_FANOUT, DEFAULT_LABELS_MAX, DEFAULT_LABELS_STRINGS_MAX,
 };
 pub use self::slice::{
-    parse_slice_at, SliceLocation, SliceOptions, SliceQuery, SliceQueryReport, SliceReport,
-    SliceSource, SliceStep, DEFAULT_SLICE_DEPTH, DEFAULT_SLICE_MAX_SOURCES,
-    DEFAULT_SLICE_MAX_STEPS, MAX_SLICE_DEPTH, MAX_SLICE_LEN, MAX_SLICE_QUERIES,
+    parse_slice_at, parse_slice_state, SliceLocation, SliceOptions, SliceQuery, SliceQueryReport,
+    SliceReport, SliceSource, SliceStep, DEFAULT_SLICE_DEPTH, DEFAULT_SLICE_MAX_SOURCES,
+    DEFAULT_SLICE_MAX_STEPS, MAX_SLICE_DEPTH, MAX_SLICE_LEN, MAX_SLICE_QUERIES, MAX_SLICE_STATE,
 };
 pub use self::symex::{
     parse_symex_address, parse_symex_peek, parse_symex_spec, Shown, SymexBranch, SymexBudgets,
