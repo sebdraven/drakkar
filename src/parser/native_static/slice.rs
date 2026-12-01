@@ -1357,8 +1357,8 @@ impl Search<'_, '_> {
                 Some(Flow::Jump(to, _) | Flow::Branch(to, _)) if func.exits.contains(&p) => to,
                 _ => continue,
             };
-            let imported = copy_import(self.ctx, to).is_some()
-                || plt_import(self.ctx, to, false).is_some();
+            let imported =
+                copy_import(self.ctx, to).is_some() || plt_import(self.ctx, to, false).is_some();
             let nested = self.instances[inst].nest >= MAX_NESTED;
             if imported || nested || fragment_at(self.ctx, self.fdes, to).is_none() {
                 continue;
