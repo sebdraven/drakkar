@@ -605,7 +605,7 @@ fn report(
         });
     }
     let matches_total = hits.len();
-    let (own, common): (Vec<&Hit>, Vec<&Hit>) = hits.iter().partition(|h| !shared(*h));
+    let (own, common): (Vec<&Hit>, Vec<&Hit>) = hits.iter().partition(|h| !shared(h));
     let mut matches = Vec::new();
     for hit in own.into_iter().chain(common).take(options.max) {
         let is_shared = shared(hit);
