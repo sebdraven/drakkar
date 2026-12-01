@@ -2583,6 +2583,10 @@ mod tests {
             "chain[]",
             "chain_truncated",
             "aliases",
+            "state",
+            "state_stores",
+            "sources_state",
+            "jump tables",
             "emplacement",
             "base",
             "@join:",
@@ -2591,6 +2595,7 @@ mod tests {
             "--native-slice-follow",
             "--native-slice-max-steps",
             "--native-slice-max-sources",
+            "--native-slice-state",
             KIND_ARG,
             KIND_INIT_MEM,
             KIND_CONST,
@@ -2603,6 +2608,7 @@ mod tests {
             REASON_COMPUTED_ADDRESS,
             REASON_UNMODELED,
             REASON_ALIAS_DEPTH,
+            REASON_STATE_DEPTH,
         ];
         for label in labels {
             assert!(legend.contains(label), "{label}");
